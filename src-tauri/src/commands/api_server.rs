@@ -236,6 +236,7 @@ pub async fn do_start(
         pool_cfg.codearts_reserve_credits,
         reserve_global,
     ));
+    apply_raccoon_pool_settings(&state.data_dir, &raccoon_pool, &pool_cfg.strategy, reserve_global);
     let (pool_count, wb_uids_len, wb_accounts_total, qoder_count, codearts_count) =
         match apply_pool_snapshot(state, &pool, &wb_pool, &qoder_pool, &buddy_ai_pool, &codearts_pool) {
             Ok(t) => t,
@@ -1924,6 +1925,14 @@ pub fn reload_pools_if_running(
         crate::tasks::raccoon_common::pool_enabled(&state.data_dir),
         std::sync::atomic::Ordering::Relaxed,
     );
+    let rc_global_strategy = load_pool_file(&state.data_dir).strategy;
+    let rc_reserve_global = crate::api_server::dispatch::load_policy(&state.data_dir).reserve_credits;
+    apply_raccoon_pool_settings(
+        &state.data_dir,
+        &shared.raccoon_pool,
+        &rc_global_strategy,
+        rc_reserve_global,
+    );
     fs_utils::app_log(
         &state.data_dir,
         &format!(
@@ -1948,6 +1957,24 @@ pub fn sync_minimax_pool_if_running(
     );
 }
 
+/// 将 `raccoon_pool_config` 中的策略 / 并发上限 / 保留积分热应用到运行中的小浣熊池。
+fn apply_raccoon_pool_settings(
+    data_dir: &std::path::Path,
+    raccoon_pool: &ApiPool,
+    global_strategy: &str,
+    reserve_global: f64,
+) {
+    let cfg = crate::tasks::raccoon_common::load_pool_settings(data_dir);
+    let raw_strategy = if cfg.strategy.trim().is_empty() {
+        global_strategy
+    } else {
+        cfg.strategy.as_str()
+    };
+    raccoon_pool.set_strategy(crate::api_server::pool::PoolStrategy::parse(raw_strategy));
+    raccoon_pool.set_concurrency_limit(cfg.account_concurrency_limit);
+    raccoon_pool.set_reserve_credits(effective_reserve(cfg.reserve_credits, reserve_global));
+}
+
 /// 网关运行中热同步商汤小浣熊账号池与总开关（服务未运行时为 no-op）。
 pub fn sync_raccoon_pool_if_running(
     state: &AppState,
@@ -1961,6 +1988,14 @@ pub fn sync_raccoon_pool_if_running(
     shared.raccoon_enabled.store(
         crate::tasks::raccoon_common::pool_enabled(&state.data_dir),
         std::sync::atomic::Ordering::Relaxed,
+    );
+    let global_strategy = load_pool_file(&state.data_dir).strategy;
+    let reserve_global = crate::api_server::dispatch::load_policy(&state.data_dir).reserve_credits;
+    apply_raccoon_pool_settings(
+        &state.data_dir,
+        &shared.raccoon_pool,
+        &global_strategy,
+        reserve_global,
     );
 }
 

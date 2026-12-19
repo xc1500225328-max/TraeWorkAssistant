@@ -748,6 +748,11 @@ fn main() {
             commands::raccoon::raccoon_models_sync,
             commands::raccoon::raccoon_pool_config_get,
             commands::raccoon::raccoon_pool_config_set,
+            commands::raccoon::raccoon_pool_config_update,
+            commands::raccoon::raccoon_pool_clear_cooldowns,
+            commands::raccoon::raccoon_settings_get,
+            commands::raccoon::raccoon_settings_set,
+            commands::raccoon::raccoon_heartbeat_all,
             tasks::scheduler::scheduler_status,
         ])
         .setup(|app| {

@@ -52,7 +52,8 @@ export type ViewKey =
   | 'raccoon-overview'
   | 'raccoon-accounts'
   | 'raccoon-checkin'
-  | 'raccoon-api-service';
+  | 'raccoon-api-service'
+  | 'raccoon-settings';
 
 /** 侧边栏应用切换（左下角 Tab）：Trae / Buddy / Qoder / CodeArts / MiniMax / 小浣熊 / 豆包 / BuddyAI */
 export type AppKey = 'trae' | 'buddy' | 'qoder' | 'codearts' | 'minimax' | 'raccoon' | 'doubao' | 'buddy-ai';
@@ -926,6 +927,22 @@ export interface RaccoonPoolConfig {
   account_count: number;
   enabled_account_count: number;
   model_count: number;
+  strategy: string; // '' 跟随全局 | 'expire_first' | 'credit_first' | 'fair_rotation' | 'random' | 'weighted' | 'p2c'
+  account_concurrency_limit: number; // 默认 1，0 = 不限
+  reserve_credits: number | null; // null = 跟随全局
+  reserve_credits_global: number; // 全局保留积分回显
+}
+
+export interface RaccoonSettings {
+  heartbeat_enabled: boolean;
+  heartbeat_interval_hours: number; // 1..=24，默认 6
+  credits_sync_enabled: boolean;
+  credits_sync_interval_hours: number; // 1..=24，默认 2
+  catalog_sync_enabled: boolean;
+  catalog_sync_hhmm: string; // HH:MM，默认 '05:55'
+  daily_check_enabled: boolean;
+  daily_check_hhmm: string; // HH:MM，默认 '09:30'
+  diag_enabled: boolean;
 }
 
 /** 网关外的设备代理日志（与 api_logger 无关） */

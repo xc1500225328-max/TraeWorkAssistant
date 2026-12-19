@@ -141,6 +141,11 @@ const TASKS: &[SchedTask] = &[
     // CodeArts 模型目录同步：签名 GET /v1/model/builtin → 原子替换 kv 缓存；
     // 默认开（无账号时内部静默跳过），05:58 错峰 Buddy 国际版
     SchedTask { key: "codearts-catalog-sync", name: "CodeArts 模型目录同步", hhmm: "05:58", kind: "models" },
+    // 商汤小浣熊后台任务：设备心跳保活 / 积分余额刷新 / 模型目录同步 / 每日积分待领巡检
+    SchedTask { key: "raccoon-heartbeat", name: "小浣熊设备心跳保活", hhmm: "06:15", kind: "refresh" },
+    SchedTask { key: "raccoon-credits", name: "小浣熊积分余额刷新", hhmm: "06:20", kind: "refresh" },
+    SchedTask { key: "raccoon-catalog-sync", name: "小浣熊模型目录同步", hhmm: "05:55", kind: "models" },
+    SchedTask { key: "raccoon-daily-check", name: "小浣熊每日积分巡检", hhmm: "09:30", kind: "fix" },
 ];
 
 /// 启动调度线程（main.rs setup 调用；启动 90s 后首跑，避开启动高峰）
@@ -290,6 +295,18 @@ fn sched_plan(st: &AppState, t: &SchedTask) -> SchedPlan {
                 .token_renew_interval_hours
                 .clamp(1, REFRESH_INTERVAL_HOURS);
             SchedPlan::EveryHours(hours)
+        }
+        "refresh" if t.key == "raccoon-heartbeat" => {
+            let hours = crate::tasks::raccoon_common::load_settings(&st.data_dir)
+                .heartbeat_interval_hours
+                .clamp(1, 24);
+            SchedPlan::EveryHours(i64::from(hours))
+        }
+        "refresh" if t.key == "raccoon-credits" => {
+            let hours = crate::tasks::raccoon_common::load_settings(&st.data_dir)
+                .credits_sync_interval_hours
+                .clamp(1, 24);
+            SchedPlan::EveryHours(i64::from(hours))
         }
         "refresh" => SchedPlan::EveryHours(REFRESH_INTERVAL_HOURS),
         // Trae JWT 续期（issue #201 P2）：固定每 6 小时（hhmm 不参与判定；开关 settings.jwt_renew_enabled）；
@@ -534,6 +551,12 @@ fn effective_hhmm(st: &AppState, t: &SchedTask) -> String {
         "codearts-catalog-sync" => Some(st.settings().codearts_catalog_sync_hhmm),
         "doubao-checkin" => Some(st.settings().doubao_checkin_hhmm),
         "doubao-sync" => Some(st.settings().doubao_sync_hhmm),
+        "raccoon-catalog-sync" => {
+            Some(crate::tasks::raccoon_common::load_settings(&st.data_dir).catalog_sync_hhmm)
+        }
+        "raccoon-daily-check" => {
+            Some(crate::tasks::raccoon_common::load_settings(&st.data_dir).daily_check_hhmm)
+        }
         _ => None,
     };
     let Some(v) = configured else {
@@ -608,6 +631,11 @@ fn enabled(st: &AppState, key: &str) -> bool {
         "qoder-catalog-sync" => st.settings().qoder_catalog_sync_enabled,
         // CodeArts 模型目录同步（CodeArts 资源调度页可改；空池内部静默跳过）
         "codearts-catalog-sync" => st.settings().codearts_catalog_sync_enabled,
+        // 商汤小浣熊后台定时任务（环境配置页可改；空池内部静默跳过）
+        "raccoon-heartbeat" => crate::tasks::raccoon_common::load_settings(&st.data_dir).heartbeat_enabled,
+        "raccoon-credits" => crate::tasks::raccoon_common::load_settings(&st.data_dir).credits_sync_enabled,
+        "raccoon-catalog-sync" => crate::tasks::raccoon_common::load_settings(&st.data_dir).catalog_sync_enabled,
+        "raccoon-daily-check" => crate::tasks::raccoon_common::load_settings(&st.data_dir).daily_check_enabled,
         // 其余任务幂等且低风险，恒开（Trae 签到 run_round 自带状态核验）
         _ => true,
     }
@@ -1216,6 +1244,82 @@ fn run_task(
         // CodeArts 模型目录同步：签名 GET /v1/model/builtin → 原子替换 kv 缓存
         //（空池/无凭证空转，网络失败返 Err 冷却重试）
         "codearts-catalog-sync" => super::codearts_catalog::run_task(st),
+        // 商汤小浣熊设备心跳保活：仅处理启用且非 suspicious/needs_relogin 账号；空池静默跳过
+        "raccoon-heartbeat" => {
+            let rows = super::raccoon_common::accounts(st)?;
+            if rows.is_empty() {
+                Ok(json!({ "ok": true, "skipped": "无小浣熊账号" }))
+            } else {
+                let res = super::raccoon_common::heartbeat_all_accounts(st)?;
+                if let Some(rt) = runtime {
+                    crate::commands::api_server::sync_raccoon_pool_if_running(st, rt);
+                }
+                let ok_cnt = res.iter().filter(|r| !r.needs_relogin).count();
+                let relogin_cnt = res.iter().filter(|r| r.needs_relogin).count();
+                Ok(json!({ "ok": true, "checked": res.len(), "healthy": ok_cnt, "relogin": relogin_cnt }))
+            }
+        }
+        // 商汤小浣熊积分余额定时刷新：空池静默跳过，刷新后同步运行池
+        "raccoon-credits" => {
+            let rows = super::raccoon_common::accounts(st)?;
+            if rows.is_empty() {
+                Ok(json!({ "ok": true, "skipped": "无小浣熊账号" }))
+            } else {
+                let snaps: Vec<_> = rows
+                    .iter()
+                    .map(|a| super::raccoon_common::fetch_credits(st, a))
+                    .collect();
+                if let Some(rt) = runtime {
+                    crate::commands::api_server::sync_raccoon_pool_if_running(st, rt);
+                }
+                let ok_cnt = snaps.iter().filter(|s| s.error.is_none()).count();
+                Ok(json!({ "ok": true, "accounts": snaps.len(), "fetched": ok_cnt }))
+            }
+        }
+        // 商汤小浣熊模型目录定时同步：空池静默跳过
+        "raccoon-catalog-sync" => {
+            let rows = super::raccoon_common::accounts(st)?;
+            if rows.is_empty() {
+                Ok(json!({ "ok": true, "skipped": "无小浣熊账号" }))
+            } else {
+                super::raccoon_common::sync_models(st)
+                    .map(|list| json!({ "ok": true, "models": list.len() }))
+            }
+        }
+        // 商汤小浣熊每日积分待领巡检：只读查询，发现待手动领取时记录摘要日志（不绕过滑块验证码）
+        "raccoon-daily-check" => {
+            let rows = super::raccoon_common::accounts(st)?;
+            if rows.is_empty() {
+                Ok(json!({ "ok": true, "skipped": "无小浣熊账号" }))
+            } else {
+                let list: Vec<_> = rows
+                    .iter()
+                    .map(|a| super::raccoon_common::check_daily_status(st, a))
+                    .collect();
+                let claimable: Vec<&str> = list
+                    .iter()
+                    .filter(|s| s.status == "claimable")
+                    .map(|s| s.name.as_str())
+                    .collect();
+                let claimed = list.iter().filter(|s| s.status == "claimed").count();
+                if !claimable.is_empty() {
+                    crate::fs_utils::app_log(
+                        &st.data_dir,
+                        &format!(
+                            "小浣熊每日积分巡检：{} 个账号待手动领取（{}），请前往官网完成验证领取",
+                            claimable.len(),
+                            claimable.join("、")
+                        ),
+                    );
+                }
+                Ok(json!({
+                    "ok": true,
+                    "total": list.len(),
+                    "claimed": claimed,
+                    "claimable": claimable.len(),
+                }))
+            }
+        }
         // Buddy 国际版凭证兜底续期（lazy 48h）：无临期账号空转，全失败返 Err 冷却重试
         "buddy-ai-renew" => crate::commands::workbuddy::buddy_ai_renew_task(st),
         // Buddy 国际版积分数据同步（get-user-resource 全池取数 → 池回写 + 快照）：
@@ -2218,5 +2322,37 @@ mod tests {
             assert!(v.get("skipped").and_then(Value::as_str).is_some(), "{key} 空池须带跳过原因");
             assert_eq!(v.get("ok").and_then(Value::as_bool), Some(true));
         }
+    }
+
+    #[test]
+    fn raccoon_scheduler_plans_and_empty_pool_skips() {
+        let st = temp_state("raccoon_sched");
+        let hb = || TASKS.iter().find(|t| t.key == "raccoon-heartbeat").unwrap();
+        let cr = || TASKS.iter().find(|t| t.key == "raccoon-credits").unwrap();
+        let cat = || TASKS.iter().find(|t| t.key == "raccoon-catalog-sync").unwrap();
+        let daily = || TASKS.iter().find(|t| t.key == "raccoon-daily-check").unwrap();
+
+        assert!(matches!(sched_plan(&st, hb()), SchedPlan::EveryHours(6)));
+        assert!(matches!(sched_plan(&st, cr()), SchedPlan::EveryHours(2)));
+        assert!(matches!(sched_plan(&st, cat()), SchedPlan::Daily(ref h) if h == "05:55"));
+        assert!(matches!(sched_plan(&st, daily()), SchedPlan::Daily(ref h) if h == "09:30"));
+
+        for key in ["raccoon-heartbeat", "raccoon-credits", "raccoon-catalog-sync", "raccoon-daily-check"] {
+            let v = run_task(key, &st, None, None).expect("空池应静默跳过");
+            assert_eq!(v.get("ok").and_then(Value::as_bool), Some(true));
+            assert!(v.get("skipped").and_then(Value::as_str).is_some());
+        }
+
+        let mut cfg = crate::tasks::raccoon_common::load_settings(&st.data_dir);
+        cfg.heartbeat_enabled = false;
+        cfg.credits_sync_interval_hours = 4;
+        cfg.catalog_sync_hhmm = "06:30".into();
+        cfg.daily_check_enabled = false;
+        crate::tasks::raccoon_common::save_settings(&st.data_dir, &cfg).unwrap();
+
+        assert!(matches!(sched_plan(&st, hb()), SchedPlan::Skip));
+        assert!(matches!(sched_plan(&st, cr()), SchedPlan::EveryHours(4)));
+        assert!(matches!(sched_plan(&st, cat()), SchedPlan::Daily(ref h) if h == "06:30"));
+        assert!(matches!(sched_plan(&st, daily()), SchedPlan::Skip));
     }
 }

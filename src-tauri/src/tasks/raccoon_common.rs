@@ -29,6 +29,7 @@ pub const OFFICIAL_UA: &str = "AsyncOpenAI/Python 2.8.0";
 const ACCOUNTS_KEY: &str = "raccoon_accounts";
 const MODELS_KEY: &str = "raccoon_models";
 pub const POOL_CONFIG_KEY: &str = "raccoon_pool_config";
+pub const SETTINGS_KEY: &str = "raccoon_settings";
 const VAULT_NS: &str = "raccoon";
 
 const EP_USER_INFO: &str = "/api/web/auth/v1/user_info";
@@ -132,23 +133,193 @@ pub struct RaccoonCreds {
     pub device_id: String,
 }
 
-#[derive(Default, Serialize, Deserialize)]
-struct PoolSwitchRow {
-    #[serde(default)]
-    enabled: bool,
+fn default_raccoon_concurrency() -> u32 {
+    1
 }
 
-pub fn pool_enabled(data_dir: &Path) -> bool {
+fn default_true() -> bool {
+    true
+}
+
+fn default_heartbeat_hours() -> u32 {
+    6
+}
+
+fn default_credits_hours() -> u32 {
+    2
+}
+
+fn default_catalog_hhmm() -> String {
+    "05:55".into()
+}
+
+fn default_daily_hhmm() -> String {
+    "09:30".into()
+}
+
+/// 小浣熊网关上游池配置（落库 `raccoon_pool_config`，兼容旧版仅含 `enabled` 的 JSON）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RaccoonPoolSettingsRow {
+    #[serde(default)]
+    pub enabled: bool,
+    /// 调度策略：空串 = 跟随全局 / expire_first / credit_first / fair_rotation / random / weighted / p2c
+    #[serde(default)]
+    pub strategy: String,
+    /// 单账号并发上限（默认 1；0 = 不限）
+    #[serde(default = "default_raccoon_concurrency")]
+    pub account_concurrency_limit: u32,
+    /// 池级保留积分（None = 跟随全局 dispatch_policy.reserve_credits）
+    #[serde(default)]
+    pub reserve_credits: Option<f64>,
+}
+
+impl Default for RaccoonPoolSettingsRow {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            strategy: String::new(),
+            account_concurrency_limit: default_raccoon_concurrency(),
+            reserve_credits: None,
+        }
+    }
+}
+
+pub fn load_pool_settings(data_dir: &Path) -> RaccoonPoolSettingsRow {
     store::db(data_dir)
         .kv_get_raw_checked(POOL_CONFIG_KEY)
         .ok()
         .flatten()
-        .and_then(|raw| serde_json::from_str::<PoolSwitchRow>(&raw).ok())
-        .map_or(false, |s| s.enabled)
+        .and_then(|raw| serde_json::from_str::<RaccoonPoolSettingsRow>(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_pool_settings(data_dir: &Path, row: &RaccoonPoolSettingsRow) -> Result<(), String> {
+    store::db(data_dir).kv_set(POOL_CONFIG_KEY, row)
+}
+
+pub fn pool_enabled(data_dir: &Path) -> bool {
+    load_pool_settings(data_dir).enabled
 }
 
 pub fn set_pool_enabled(data_dir: &Path, enabled: bool) -> Result<(), String> {
-    store::db(data_dir).kv_set(POOL_CONFIG_KEY, &PoolSwitchRow { enabled })
+    let mut row = load_pool_settings(data_dir);
+    row.enabled = enabled;
+    save_pool_settings(data_dir, &row)
+}
+
+/// 小浣熊环境与后台调度配置（落库 `raccoon_settings`）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RaccoonSettings {
+    #[serde(default = "default_true")]
+    pub heartbeat_enabled: bool,
+    #[serde(default = "default_heartbeat_hours")]
+    pub heartbeat_interval_hours: u32,
+    #[serde(default = "default_true")]
+    pub credits_sync_enabled: bool,
+    #[serde(default = "default_credits_hours")]
+    pub credits_sync_interval_hours: u32,
+    #[serde(default = "default_true")]
+    pub catalog_sync_enabled: bool,
+    #[serde(default = "default_catalog_hhmm")]
+    pub catalog_sync_hhmm: String,
+    #[serde(default = "default_true")]
+    pub daily_check_enabled: bool,
+    #[serde(default = "default_daily_hhmm")]
+    pub daily_check_hhmm: String,
+    #[serde(default)]
+    pub diag_enabled: bool,
+}
+
+impl Default for RaccoonSettings {
+    fn default() -> Self {
+        Self {
+            heartbeat_enabled: true,
+            heartbeat_interval_hours: default_heartbeat_hours(),
+            credits_sync_enabled: true,
+            credits_sync_interval_hours: default_credits_hours(),
+            catalog_sync_enabled: true,
+            catalog_sync_hhmm: default_catalog_hhmm(),
+            daily_check_enabled: true,
+            daily_check_hhmm: default_daily_hhmm(),
+            diag_enabled: false,
+        }
+    }
+}
+
+pub fn is_valid_hhmm(s: &str) -> bool {
+    let t = s.trim();
+    match t.split_once(':') {
+        Some((h, m)) if h.len() == 2 && m.len() == 2 => {
+            matches!((h.parse::<u8>(), m.parse::<u8>()), (Ok(hh), Ok(mm)) if hh < 24 && mm < 60)
+        }
+        _ => false,
+    }
+}
+
+pub fn load_settings(data_dir: &Path) -> RaccoonSettings {
+    let mut s = store::db(data_dir)
+        .kv_get_raw_checked(SETTINGS_KEY)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<RaccoonSettings>(&raw).ok())
+        .unwrap_or_default();
+    s.heartbeat_interval_hours = s.heartbeat_interval_hours.clamp(1, 24);
+    s.credits_sync_interval_hours = s.credits_sync_interval_hours.clamp(1, 24);
+    if !is_valid_hhmm(&s.catalog_sync_hhmm) {
+        s.catalog_sync_hhmm = default_catalog_hhmm();
+    }
+    if !is_valid_hhmm(&s.daily_check_hhmm) {
+        s.daily_check_hhmm = default_daily_hhmm();
+    }
+    s
+}
+
+pub fn save_settings(data_dir: &Path, input: &RaccoonSettings) -> Result<RaccoonSettings, String> {
+    let catalog_hhmm = input.catalog_sync_hhmm.trim().to_string();
+    if !is_valid_hhmm(&catalog_hhmm) {
+        return Err(format!("模型同步时刻格式无效：{catalog_hhmm}（应为 HH:MM）"));
+    }
+    let daily_hhmm = input.daily_check_hhmm.trim().to_string();
+    if !is_valid_hhmm(&daily_hhmm) {
+        return Err(format!("每日巡检时刻格式无效：{daily_hhmm}（应为 HH:MM）"));
+    }
+    let normalized = RaccoonSettings {
+        heartbeat_enabled: input.heartbeat_enabled,
+        heartbeat_interval_hours: input.heartbeat_interval_hours.clamp(1, 24),
+        credits_sync_enabled: input.credits_sync_enabled,
+        credits_sync_interval_hours: input.credits_sync_interval_hours.clamp(1, 24),
+        catalog_sync_enabled: input.catalog_sync_enabled,
+        catalog_sync_hhmm: catalog_hhmm,
+        daily_check_enabled: input.daily_check_enabled,
+        daily_check_hhmm: daily_hhmm,
+        diag_enabled: input.diag_enabled,
+    };
+    store::db(data_dir).kv_set(SETTINGS_KEY, &normalized)?;
+    Ok(normalized)
+}
+
+/// 对全部启用且无需重登（且非 suspicious）的小浣熊账号执行一次设备心跳保活。
+pub fn heartbeat_all_accounts(state: &AppState) -> Result<Vec<RaccoonHealthResult>, String> {
+    let rows = accounts(state)?;
+    let mut results = Vec::new();
+    for row in rows {
+        if !row.enabled || row.needs_relogin || row.device_bind_state.eq_ignore_ascii_case("suspicious") {
+            continue;
+        }
+        match heartbeat_account(state, &row.id) {
+            Ok(res) => results.push(res),
+            Err(err) => results.push(RaccoonHealthResult {
+                id: row.id,
+                name: row.name,
+                device_bind_state: row.device_bind_state,
+                trusted: row.trusted,
+                needs_relogin: row.needs_relogin,
+                bound_device_id: row.bound_device_id,
+                message: err,
+            }),
+        }
+    }
+    Ok(results)
 }
 
 pub fn accounts_for_dir(data_dir: &Path) -> Vec<RaccoonAccountView> {
@@ -1364,5 +1535,60 @@ mod tests {
         assert_eq!(list[0].multiplier, Some(0.0));
         assert_eq!(list[0].supports_images, Some(true));
         assert_eq!(list[0].category, "旗舰");
+    }
+
+    #[test]
+    fn pool_settings_backward_compatible_and_settings_validate() {
+        let dir = std::env::temp_dir().join(format!(
+            "aiwork_raccoon_cfg_test_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 旧版仅含 enabled 的 JSON 反序列化应保留新字段默认值
+        store::db(&dir)
+            .kv_set(POOL_CONFIG_KEY, &json!({ "enabled": true }))
+            .unwrap();
+        let row = load_pool_settings(&dir);
+        assert!(row.enabled);
+        assert_eq!(row.strategy, "");
+        assert_eq!(row.account_concurrency_limit, 1);
+        assert_eq!(row.reserve_credits, None);
+
+        // set_pool_enabled 不应覆盖已有策略/并发/保留积分
+        let custom = RaccoonPoolSettingsRow {
+            enabled: true,
+            strategy: "fair_rotation".into(),
+            account_concurrency_limit: 3,
+            reserve_credits: Some(50.0),
+        };
+        save_pool_settings(&dir, &custom).unwrap();
+        set_pool_enabled(&dir, false).unwrap();
+        let after = load_pool_settings(&dir);
+        assert!(!after.enabled);
+        assert_eq!(after.strategy, "fair_rotation");
+        assert_eq!(after.account_concurrency_limit, 3);
+        assert_eq!(after.reserve_credits, Some(50.0));
+
+        // RaccoonSettings 默认值与合法性校验
+        let def = load_settings(&dir);
+        assert!(def.heartbeat_enabled);
+        assert_eq!(def.heartbeat_interval_hours, 6);
+        assert_eq!(def.catalog_sync_hhmm, "05:55");
+        let mut bad = def.clone();
+        bad.catalog_sync_hhmm = "25:99".into();
+        assert!(save_settings(&dir, &bad).is_err());
+
+        let mut good = def;
+        good.heartbeat_interval_hours = 99; // 应 clamp 到 24
+        good.credits_sync_interval_hours = 0; // 应 clamp 到 1
+        good.catalog_sync_hhmm = "06:15".into();
+        good.daily_check_hhmm = "10:00".into();
+        good.diag_enabled = true;
+        let saved = save_settings(&dir, &good).unwrap();
+        assert_eq!(saved.heartbeat_interval_hours, 24);
+        assert_eq!(saved.credits_sync_interval_hours, 1);
+        assert_eq!(load_settings(&dir), saved);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

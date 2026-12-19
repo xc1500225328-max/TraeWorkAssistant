@@ -82,6 +82,7 @@ import type {
   RaccoonDailyStatus,
   RaccoonModelInfo,
   RaccoonPoolConfig,
+  RaccoonSettings,
   PoolStatus,
   ProfileInfo,
   ProxyLogListResult,
@@ -1494,6 +1495,18 @@ export const api = {
     poolConfigGet: () => invoke<RaccoonPoolConfig>('raccoon_pool_config_get'),
     poolConfigSet: (enabled: boolean) =>
       invoke<RaccoonPoolConfig>('raccoon_pool_config_set', { enabled }),
+    poolConfigUpdate: (p: {
+      enabled?: boolean | null;
+      strategy?: string | null;
+      accountConcurrencyLimit?: number | null;
+      reserveCredits?: number | null;
+      resetReserveCredits?: boolean | null;
+    }) => invoke<RaccoonPoolConfig>('raccoon_pool_config_update', p),
+    poolClearCooldowns: () => invoke<number>('raccoon_pool_clear_cooldowns'),
+    settingsGet: () => invoke<RaccoonSettings>('raccoon_settings_get'),
+    settingsSet: (settings: RaccoonSettings) =>
+      invoke<RaccoonSettings>('raccoon_settings_set', { settings }),
+    heartbeatAll: () => invoke<RaccoonHealthResult[]>('raccoon_heartbeat_all'),
   },
 };
 

@@ -49,6 +49,7 @@ import RaccoonOverview from './pages/raccoon/RaccoonOverview';
 import RaccoonAccounts from './pages/raccoon/RaccoonAccounts';
 import RaccoonCheckin from './pages/raccoon/RaccoonCheckin';
 import RaccoonApiService from './pages/raccoon/RaccoonApiService';
+import RaccoonSettings from './pages/raccoon/RaccoonSettings';
 import ApiManagerModal from './components/api/ApiManagerModal';
 import TraeWorkMigrationGuide from './components/TraeWorkMigrationGuide';
 
@@ -144,6 +145,8 @@ function renderView(view: string) {
       return <RaccoonCheckin />;
     case 'raccoon-api-service':
       return <RaccoonApiService />;
+    case 'raccoon-settings':
+      return <RaccoonSettings />;
     default:
       return <Dashboard />;
   }

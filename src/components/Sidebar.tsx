@@ -104,6 +104,7 @@ const RACCOON_NAV: { key: ViewKey; label: string; icon: typeof Users }[] = [
   { key: 'raccoon-accounts', label: '账号管理', icon: Users },
   { key: 'raccoon-checkin', label: '每日积分', icon: PlayCircle },
   { key: 'raccoon-api-service', label: '资源调度', icon: Server },
+  { key: 'raccoon-settings', label: '环境配置', icon: Settings },
 ];
 
 /** 应用切换 Tab：trae = 当前菜单；buddy = 批次1接入；qoder = F-80 接入；doubao = 接入中；
