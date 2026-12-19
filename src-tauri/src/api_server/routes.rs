@@ -4133,7 +4133,7 @@ mod tests {
         unified_catalog::save_whitelist(&f.dir, &[]).unwrap();
         f.state.wb_pool.sync_from_wb(
             &[super::super::pool::WbSyncAccount {
-                uid: "b1".into(), name: "acc".into(), token: "tk".into(), domain: "d".into(),
+                uid: "b1".into(), upstream_uid: String::new(), name: "acc".into(), token: "tk".into(), domain: "d".into(),
                 enterprise_id: String::new(), global_region: false, credits: Some(10.0),
                 credits_expire_at: None, credits_fetched_at: None, needs_relogin: false,
                 group_id: String::new(),

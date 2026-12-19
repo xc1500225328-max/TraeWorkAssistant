@@ -969,6 +969,7 @@ mod wb_fingerprint_pair_tests {
     fn wb_account(uid: &str, token: &str, needs_relogin: bool) -> WbSyncAccount {
         WbSyncAccount {
             uid: uid.into(),
+            upstream_uid: String::new(),
             name: format!("acct-{uid}"),
             token: token.into(),
             domain: String::new(),
@@ -3194,23 +3195,55 @@ pub async fn api_wb_catalog_sync(state: State<'_, AppState>) -> Result<usize, St
 }
 
 /// WB 上游模型目录同步实现（手动命令与调度器 wb-catalog-sync 共用）：
-/// accounts 由调用方取好（wb_upstream_accounts，避免双读 pool/token store），
-/// 取首个含凭证账号拉取并替换目录；空列表时 Err（调度侧据此转静默跳过不计失败）
+/// accounts 由调用方取好（wb_upstream_accounts，避免双读 pool/token store）；
+/// 优先尝试未标记需重登的账号，遇到 HTTP 401 自动轮询下一个账号；
+/// 全部账号 401 时给出明确的「OAuth 重登」指引；空列表时 Err（调度侧据此转静默跳过）。
 pub(crate) fn wb_catalog_sync_impl(
     data_dir: &std::path::Path,
     accounts: &[crate::api_server::pool::WbSyncAccount],
 ) -> Result<usize, String> {
-    let acct = accounts
-        .first()
-        .ok_or("无可用 WB 账号凭证，无法拉取上游目录")?;
-    crate::api_server::wb_catalog::fetch_and_replace(
-        data_dir,
-        &acct.uid,
-        &acct.token,
-        &acct.domain,
-        &acct.enterprise_id,
-        acct.global_region,
-    )
+    wb_catalog_sync_with(accounts, |acct| {
+        crate::api_server::wb_catalog::fetch_and_replace(
+            data_dir,
+            acct.wb_user_id(),
+            &acct.token,
+            &acct.domain,
+            &acct.enterprise_id,
+            acct.global_region,
+        )
+    })
+}
+
+fn wb_catalog_sync_with<F>(
+    accounts: &[crate::api_server::pool::WbSyncAccount],
+    mut fetch: F,
+) -> Result<usize, String>
+where
+    F: FnMut(&crate::api_server::pool::WbSyncAccount) -> Result<usize, String>,
+{
+    if accounts.is_empty() {
+        return Err("无可用 WB 账号凭证，无法拉取上游目录".into());
+    }
+    let ordered: Vec<&crate::api_server::pool::WbSyncAccount> = accounts
+        .iter()
+        .filter(|a| !a.needs_relogin)
+        .chain(accounts.iter().filter(|a| a.needs_relogin))
+        .collect();
+    let mut auth_401_count = 0usize;
+    let mut last_401_err = String::new();
+    for acct in ordered {
+        match fetch(acct) {
+            Ok(n) => return Ok(n),
+            Err(e) if e.contains("HTTP 401") => {
+                auth_401_count += 1;
+                last_401_err = e;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(format!(
+        "Buddy 账号凭证已失效（共尝试 {auth_401_count} 个账号均返回 HTTP 401），请在「WorkBuddy 账号管理」通过 OAuth 重新登录后重试（{last_401_err}）"
+    ))
 }
 
 /// 列出 wb_model_catalog.json 中的 WB 模型（Buddy API 服务页展示模型 id/倍率/档位）
@@ -4276,6 +4309,7 @@ mod pool_merge_tests {
         use crate::api_server::pool::WbSyncAccount;
         let acc = |uid: &str| WbSyncAccount {
             uid: uid.into(),
+            upstream_uid: String::new(),
             name: String::new(),
             token: "t".into(),
             domain: String::new(),
@@ -4501,5 +4535,79 @@ mod lan_iface_tests {
             assert!(!is_virtual_iface(&e.name), "虚拟网卡泄漏: {}", e.name);
             assert!(!ips[..i].iter().any(|p| p.ip == e.ip), "重复 IP: {}", e.ip);
         }
+    }
+}
+
+#[cfg(test)]
+mod wb_catalog_sync_tests {
+    use super::wb_catalog_sync_with;
+    use crate::api_server::pool::WbSyncAccount;
+
+    fn sample_acct(uid: &str, needs_relogin: bool) -> WbSyncAccount {
+        WbSyncAccount {
+            uid: uid.into(),
+            upstream_uid: String::new(),
+            name: uid.into(),
+            token: format!("tk-{uid}"),
+            domain: "www.codebuddy.cn".into(),
+            enterprise_id: String::new(),
+            global_region: false,
+            credits: None,
+            credits_expire_at: None,
+            credits_fetched_at: None,
+            needs_relogin,
+            group_id: String::new(),
+        }
+    }
+
+    #[test]
+    fn empty_accounts_returns_err() {
+        let err = wb_catalog_sync_with(&[], |_| Ok(10)).unwrap_err();
+        assert!(err.contains("无可用 WB 账号凭证"), "actual: {err}");
+    }
+
+    #[test]
+    fn prefers_healthy_and_fails_over_on_401() {
+        let accounts = vec![
+            sample_acct("stale-marked", true),
+            sample_acct("expired-1", false),
+            sample_acct("healthy-2", false),
+        ];
+        let mut order = Vec::new();
+        let n = wb_catalog_sync_with(&accounts, |a| {
+            order.push(a.uid.clone());
+            if a.uid == "healthy-2" {
+                Ok(18)
+            } else {
+                Err("目录接口 HTTP 401: body 摘要: 401 Authorization Required".into())
+            }
+        })
+        .unwrap();
+        assert_eq!(n, 18);
+        assert_eq!(order, vec!["expired-1", "healthy-2"]);
+    }
+
+    #[test]
+    fn all_401_reports_actionable_relogin_hint() {
+        let accounts = vec![sample_acct("a1", false), sample_acct("a2", false)];
+        let err = wb_catalog_sync_with(&accounts, |_| {
+            Err("目录接口 HTTP 401: body 摘要: 401".into())
+        })
+        .unwrap_err();
+        assert!(err.contains("共尝试 2 个账号均返回 HTTP 401"), "actual: {err}");
+        assert!(err.contains("OAuth 重新登录"), "actual: {err}");
+    }
+
+    #[test]
+    fn non_401_stops_immediately() {
+        let accounts = vec![sample_acct("a1", false), sample_acct("a2", false)];
+        let mut calls = 0;
+        let err = wb_catalog_sync_with(&accounts, |_| {
+            calls += 1;
+            Err("目录请求失败: timeout".into())
+        })
+        .unwrap_err();
+        assert_eq!(calls, 1);
+        assert!(err.contains("timeout"), "actual: {err}");
     }
 }

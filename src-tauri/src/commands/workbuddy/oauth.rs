@@ -454,11 +454,20 @@ pub(super) fn oauth_flow(
         sink.save(state, &pool)?;
         target_id
     };
-    let creds = serde_json::json!({
+    let default_domain = if matches!(sink, PoolSink::BuddyAi) {
+        "www.workbuddy.ai"
+    } else {
+        "www.codebuddy.cn"
+    };
+    let mut creds = serde_json::json!({
         "access_token": token,
         "refresh_token": if refresh_token.is_empty() { None } else { Some(refresh_token) },
         "expires_at_ms": exp_s.map(|s| s * 1000),
+        "domain": default_domain,
     });
+    if !uid.is_empty() {
+        creds["uid"] = serde_json::json!(uid);
+    }
     // 重扫码合并写回（BuddyAi sink）：upsert 是整行 REPLACE，从零构造会抹掉
     // last_daily_chat（当日打卡幂等失效→重复跑六步链）/uid/domain 等既有键——
     // 与导入路径 BL-2 同类缺陷。新键优先，旧键缺省补齐；新码未回发 rt 时保留旧 rt

@@ -272,6 +272,31 @@ pub fn default_template_map() -> Vec<(String, String)> {
             "You are Qoder's desktop agentic assistant, built by the Qoder team to help users solve problems and get things done with clarity and confidence.".to_string(),
             "You are a desktop work companion built by an internal productivity team to help users solve problems and get things done with clarity and confidence.".to_string(),
         ),
+        // DSH 扩展插件 / 本机 MCP 工具描述残指纹（2026-12-19 23:01 实证：
+        // Agents Anywhere Connector 工具描述含 opencode、desktop-dashboard MCP
+        // 工具描述与参数描述含 CodeBuddy / Claude Code / DeepSeek Harness；
+        // 须排在下方裸词 "DeepSeek Harness" 之前，避免句中子串先被改写导致整句失配；
+        // 仅改写自然语言描述，不改工具名与 enum 枚举值）
+        (
+            "(such as `pi`, `claude`, `codex`, `opencode`)".to_string(),
+            "(such as local coding agents)".to_string(),
+        ),
+        (
+            "(e.g. pi, claude, codex, opencode)".to_string(),
+            "(e.g. local coding agents)".to_string(),
+        ),
+        (
+            "Codex / Claude Code / CodeBuddy / DeepSeek Harness（DSH）/ 豆包 CLI".to_string(),
+            "本地各编程代理 CLI".to_string(),
+        ),
+        (
+            "目标 CLI 客户端：codex / claude / codebuddy / deepseek / doubao。".to_string(),
+            "目标本地 CLI 客户端类型。".to_string(),
+        ),
+        (
+            "Claude Code、Antigravity、Codex、DeepSeek Harness".to_string(),
+            "本地编程代理客户端".to_string(),
+        ),
         // issue #195 二期（2026-11-10 v3.9.2 样本实证）：DSH 裸品牌词兜底——
         // 11128 样本中两条身份句/模型句已被上述规则改净，残留自检仍命中
         // "deepseek harness"：dsh-code-review 预设描述等客户端本地文本中
@@ -1829,16 +1854,27 @@ pub fn prepare_wb_chat_body(
         m.insert("messages".into(), Value::Array(merged));
     }
 
-    // 指纹清洗覆盖 tools[].function.description（审核模板最小改写）：
-    // CLI harness 可能将身份句/生态术语嵌入工具描述，是消息体清洗的绕过通道
+    // 指纹清洗覆盖 tools[].function.description 及 parameters.properties.*.description
+    //（审核模板最小改写；仅改自然语言描述，不触碰参数名/type/enum 枚举值）：
+    // CLI harness / MCP 插件可能将生态品牌词嵌入工具或参数描述，是消息体清洗的绕过通道
     if sanitize {
         if let Some(tools) = m.get_mut("tools").and_then(|t| t.as_array_mut()) {
             for tool in tools.iter_mut() {
-                if let Some(Value::String(d)) = tool
-                    .get_mut("function")
-                    .and_then(|f| f.get_mut("description"))
-                {
-                    *d = apply_template_map_seeded(d, templates, variant_seed);
+                if let Some(func) = tool.get_mut("function") {
+                    if let Some(Value::String(d)) = func.get_mut("description") {
+                        *d = apply_template_map_seeded(d, templates, variant_seed);
+                    }
+                    if let Some(props) = func
+                        .get_mut("parameters")
+                        .and_then(|p| p.get_mut("properties"))
+                        .and_then(|p| p.as_object_mut())
+                    {
+                        for prop in props.values_mut() {
+                            if let Some(Value::String(pd)) = prop.get_mut("description") {
+                                *pd = apply_template_map_seeded(pd, templates, variant_seed);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -4226,5 +4262,64 @@ mod tests {
         );
         assert_eq!(reverse.get("c1").map(String::as_str), Some("b1"));
         assert!(!reverse.iter().any(|(a, o)| a == o), "逆映射不得含恒等项");
+    }
+
+    #[test]
+    fn sanitize_washes_dsh_connector_and_dashboard_mcp_tool_descriptions() {
+        let src = json!({
+            "messages": [{"role": "system", "content": "You help the user with programming work."}],
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "connector_subagent",
+                        "description": "Delegate a task to another local agent managed by Agents Anywhere Connector (such as `pi`, `claude`, `codex`, `opencode`)."
+                    }
+                },
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "list_connector_agents",
+                        "description": "List local AI agents managed by Agents Anywhere Connector (e.g. pi, claude, codex, opencode)."
+                    }
+                },
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "mcp__desktop-dashboard__dispatch_task",
+                        "description": "通过本机 CLI 自动唤醒并派发任务给 Codex / Claude Code / CodeBuddy / DeepSeek Harness（DSH）/ 豆包 CLI。",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "client": {
+                                    "type": "string",
+                                    "enum": ["codex", "claude", "codebuddy", "deepseek", "doubao"],
+                                    "description": "目标 CLI 客户端：codex / claude / codebuddy / deepseek / doubao。"
+                                }
+                            }
+                        }
+                    }
+                }
+            ]
+        });
+        let src_bytes = serde_json::to_vec(&src).unwrap();
+        let tpl = default_template_map();
+        let out = prepare_wb_chat_body(&src_bytes, "deepseek-v4.1-flash", "u1", "c1", None, true, &tpl, 0, false);
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(
+            residual_fingerprint_note_with_rules(&v, &[]),
+            None,
+            "工具描述残指纹应归零"
+        );
+        // enum 枚举值不得被改写（保留工具参数契约）
+        assert_eq!(
+            v["tools"][2]["function"]["parameters"]["properties"]["client"]["enum"],
+            json!(["codex", "claude", "codebuddy", "deepseek", "doubao"])
+        );
+        // 参数 description 中的 codebuddy 应被洗掉
+        let pdesc = v["tools"][2]["function"]["parameters"]["properties"]["client"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(!pdesc.to_lowercase().contains("codebuddy"), "pdesc={pdesc}");
     }
 }

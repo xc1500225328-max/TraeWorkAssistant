@@ -2041,6 +2041,7 @@ mod tests {
             pool.sync_from_wb(
                 &[super::super::pool::WbSyncAccount {
                     uid: if trae { "t1" } else { "b1" }.into(),
+                    upstream_uid: String::new(),
                     name: "acc".into(),
                     token: "tk".into(),
                     domain: if trae { String::new() } else { "d".into() },
@@ -2061,6 +2062,7 @@ mod tests {
             self.state.wb_pool.sync_from_wb(
                 &[super::super::pool::WbSyncAccount {
                     uid: uid.into(),
+                    upstream_uid: String::new(),
                     name: "acc2".into(),
                     token: "tk".into(),
                     domain: "d".into(),
@@ -2086,6 +2088,7 @@ mod tests {
             self.state.pool.sync_from_wb(
                 &[super::super::pool::WbSyncAccount {
                     uid: "t1".into(),
+                    upstream_uid: String::new(),
                     name: "acc".into(),
                     token: "tk".into(),
                     domain: String::new(),
@@ -3315,6 +3318,7 @@ mod tests {
         f.state.buddy_ai_pool.sync_from_wb(
             &[super::super::pool::WbSyncAccount {
                 uid: "g1".into(),
+                upstream_uid: String::new(),
                 name: "intl".into(),
                 token: "tk".into(),
                 domain: "www.workbuddy.ai".into(),
@@ -3371,6 +3375,7 @@ mod tests {
         f.state.buddy_ai_pool.sync_from_wb(
             &[super::super::pool::WbSyncAccount {
                 uid: "g1".into(),
+                upstream_uid: String::new(),
                 name: "intl".into(),
                 token: "tk".into(),
                 domain: "www.workbuddy.ai".into(),
@@ -3406,6 +3411,7 @@ mod tests {
         f.state.buddy_ai_pool.sync_from_wb(
             &[super::super::pool::WbSyncAccount {
                 uid: "g1".into(),
+                upstream_uid: String::new(),
                 name: "intl".into(),
                 token: "tk".into(),
                 domain: "www.workbuddy.ai".into(),
@@ -3979,6 +3985,7 @@ mod tests {
         let f = fixture(&[], None, None);
         f.state.buddy_ai_pool.sync_from_wb(&[super::super::pool::WbSyncAccount {
             uid: "g1".into(),
+            upstream_uid: String::new(),
             name: "intl".into(),
             token: "tk".into(),
             domain: "d".into(),
@@ -4355,6 +4362,7 @@ mod tests {
         f.state.buddy_ai_pool.sync_from_wb(
             &[super::super::pool::WbSyncAccount {
                 uid: "g1".into(),
+                upstream_uid: String::new(),
                 name: "intl".into(),
                 token: "tk".into(),
                 domain: "www.workbuddy.ai".into(),

@@ -227,6 +227,8 @@ pub struct PoolEntry {
     /// 连续熔断次数（Server 错误 30m 起指数递增至 6h）
     pub cb_trips: u32,
     // ── WorkBuddy 上游凭证头字段（T2.1；SOLO 账号为空串/false）──
+    /// 上游真实用户 UUID（用于 X-User-Id / 设备指纹派生；与内部槽位键 `uid=wb-xxx` 分离）
+    pub upstream_uid: String,
     pub domain: String,
     pub enterprise_id: String,
     pub global_region: bool,
@@ -787,6 +789,7 @@ impl ApiPool {
                         successes: 0,
                         failures: 0,
                         cb_trips: 0,
+                        upstream_uid: String::new(),
                         domain: String::new(),
                         enterprise_id: String::new(),
                         global_region: false,
@@ -877,10 +880,10 @@ impl ApiPool {
         // 预估记账续存（issue #245）：retain 保留的非 WB 条目同样续存均耗；
         // WB 条目全量重建后按 uid 回填（快照换新只续均耗不续计数）
         let prev_estimates = take_estimates(&entries);
-        // 仅替换 WB 形态的条目：以 domain/global_region 任一非空/true 识别。
-        // 实际部署中 SOLO 与 WB 不同时入池（api 服务单实例二选一上游），
-        // 但这里保持防御性：不清空非 WB 条目。
-        entries.retain(|_, e| e.domain.is_empty() && !e.global_region);
+        // wb_pool / buddy_ai_pool 均为独立池实例（同 sync_from_qoder）；
+        // 此前 `retain(|_, e| e.domain.is_empty() && !e.global_region)` 会在 CN OAuth
+        // 账号 domain 为空时永久保留失效僵尸条目，导致重复入池与池一致性巡检永远不收敛。
+        entries.clear();
         let enabled_set: HashSet<&str> = enabled.iter().map(|s| s.as_str()).collect();
         for a in accounts {
             if !enabled_set.contains(a.uid.as_str()) || a.token.is_empty() {
@@ -908,6 +911,7 @@ impl ApiPool {
                     successes: 0,
                     failures: 0,
                     cb_trips: 0,
+                    upstream_uid: a.upstream_uid.clone(),
                     domain: a.domain.clone(),
                     enterprise_id: a.enterprise_id.clone(),
                     global_region: a.global_region,
@@ -961,6 +965,7 @@ impl ApiPool {
                     successes: 0,
                     failures: 0,
                     cb_trips: 0,
+                    upstream_uid: String::new(),
                     domain: String::new(),
                     enterprise_id: String::new(),
                     global_region: false,
@@ -1011,6 +1016,7 @@ impl ApiPool {
                     successes: 0,
                     failures: 0,
                     cb_trips: 0,
+                    upstream_uid: String::new(),
                     domain: String::new(),
                     enterprise_id: String::new(),
                     global_region: false,
@@ -1072,6 +1078,7 @@ impl ApiPool {
                     successes: 0,
                     failures: 0,
                     cb_trips: 0,
+                    upstream_uid: String::new(),
                     domain: a.region.clone(),
                     enterprise_id: String::new(),
                     global_region: a.region == "en",
@@ -1129,6 +1136,7 @@ impl ApiPool {
                     successes: 0,
                     failures: 0,
                     cb_trips: 0,
+                    upstream_uid: String::new(),
                     domain: String::new(),
                     enterprise_id: String::new(),
                     global_region: false,
@@ -1170,6 +1178,7 @@ impl ApiPool {
         let reserve = self.reserve_credits();
         entries.get(uid).filter(|e| selectable(e, &tried, now, reserve, skip_credit_filters)).map(|e| PickedAccount {
             uid: e.uid.clone(),
+            upstream_uid: e.upstream_uid.clone(),
             jwt: e.jwt.clone(),
             device_id: e.device_id.clone(),
             machine_id: e.machine_id.clone(),
@@ -1306,6 +1315,7 @@ impl ApiPool {
         }
         let account = PickedAccount {
             uid: picked.uid.clone(),
+            upstream_uid: picked.upstream_uid.clone(),
             jwt: picked.jwt.clone(),
             device_id: picked.device_id.clone(),
             machine_id: picked.machine_id.clone(),
@@ -1462,6 +1472,7 @@ impl ApiPool {
         };
         let account = PickedAccount {
             uid: picked.uid.clone(),
+            upstream_uid: picked.upstream_uid.clone(),
             jwt: picked.jwt.clone(),
             device_id: picked.device_id.clone(),
             machine_id: picked.machine_id.clone(),
@@ -1540,6 +1551,7 @@ impl ApiPool {
             .map(|e| {
                 (
                     e.uid.clone(),
+                    e.upstream_uid.clone(),
                     e.jwt.clone(),
                     e.device_id.clone(),
                     e.machine_id.clone(),
@@ -1559,12 +1571,13 @@ impl ApiPool {
         let event = format!("sticky_expire_yield from={sticky_uid} to={}", target.0);
         let account = PickedAccount {
             uid: target.0,
-            jwt: target.1,
-            device_id: target.2,
-            machine_id: target.3,
-            domain: target.4,
-            enterprise_id: target.5,
-            global_region: target.6,
+            upstream_uid: target.1,
+            jwt: target.2,
+            device_id: target.3,
+            machine_id: target.4,
+            domain: target.5,
+            enterprise_id: target.6,
+            global_region: target.7,
             // 候选取自快照空闲集：绑定语义交路由侧 CAS 复核（TOCTOU 收紧）
             over_limit: false,
         };
@@ -2128,6 +2141,8 @@ pub struct PoolDiagnosis {
 
 pub struct PickedAccount {
     pub uid: String,
+    /// WorkBuddy 上游真实用户 UUID（X-User-Id / 设备指纹派生用；空时回退 uid）
+    pub upstream_uid: String,
     pub jwt: String,
     pub device_id: String,
     pub machine_id: String,
@@ -2141,9 +2156,22 @@ pub struct PickedAccount {
     pub over_limit: bool,
 }
 
+impl PickedAccount {
+    /// 发往 WorkBuddy 上游 `X-User-Id` 的真实用户 UUID（缺省回退内部槽位 id）
+    pub fn wb_user_id(&self) -> &str {
+        if self.upstream_uid.is_empty() {
+            &self.uid
+        } else {
+            &self.upstream_uid
+        }
+    }
+}
+
 /// WorkBuddy 账号入池同步结构（T2.1）
 pub struct WbSyncAccount {
     pub uid: String,
+    /// 上游真实用户 UUID（非空时覆盖 X-User-Id，避免把本地槽位 id `wb-xxx` 发给腾讯网关）
+    pub upstream_uid: String,
     pub name: String,
     pub token: String,
     pub domain: String,
@@ -2158,6 +2186,17 @@ pub struct WbSyncAccount {
     pub needs_relogin: bool,
     /// 所属 Buddy 分组 id（空 = 未分组）；池分组筛选在装配层按此过滤
     pub group_id: String,
+}
+
+impl WbSyncAccount {
+    /// 发往 WorkBuddy 上游 `X-User-Id` 的真实用户 UUID（缺省回退内部槽位 id）
+    pub fn wb_user_id(&self) -> &str {
+        if self.upstream_uid.is_empty() {
+            &self.uid
+        } else {
+            &self.upstream_uid
+        }
+    }
 }
 
 /// Qoder 账号入池同步结构（p3-3）：uid 即 Cosy user_id（也是 token store 键）。
@@ -3459,6 +3498,7 @@ mod tests {
             err_count: 0, until: 0, reason: String::new(),
             device_id: String::new(), machine_id: String::new(),
             hard_until: 0, last_used: 1000, successes: 0, failures: 0, cb_trips: 0,
+            upstream_uid: String::new(),
             domain: String::new(), enterprise_id: String::new(), global_region: false,
             refresh_invalid: false,
         };
@@ -3472,6 +3512,7 @@ mod tests {
                 err_count: 0, until: 0, reason: String::new(),
                 device_id: String::new(), machine_id: String::new(),
                 hard_until: 0, last_used: 0, successes: 0, failures: 0, cb_trips: 0,
+                upstream_uid: String::new(),
                 domain: String::new(), enterprise_id: String::new(), global_region: false,
                 refresh_invalid: false,
             }
@@ -3525,6 +3566,7 @@ mod tests {
             successes: 0,
             failures: 0,
             cb_trips: 0,
+            upstream_uid: String::new(),
             domain: String::new(),
             enterprise_id: String::new(),
             global_region: false,
@@ -3860,6 +3902,7 @@ mod tests {
         pool.sync_from_wb(
             &[crate::api_server::pool::WbSyncAccount {
                 uid: "wb-abc".into(),
+                upstream_uid: "4a4dc094-9cf7-4b99-92f4-ed622f3130e0".into(),
                 name: "WB账号".into(),
                 token: "tk".into(),
                 domain: "workbuddy.ai".into(),
@@ -3876,6 +3919,7 @@ mod tests {
         pool.set_strategy(PoolStrategy::CreditFirst);
         let picked = pool.pick_excluding_constrained(&HashSet::new(), None, None).unwrap();
         assert_eq!(picked.uid, "wb-abc");
+        assert_eq!(picked.wb_user_id(), "4a4dc094-9cf7-4b99-92f4-ed622f3130e0");
         assert!(picked.global_region);
         assert_eq!(picked.domain, "workbuddy.ai");
         assert_eq!(picked.enterprise_id, "e1");
@@ -3883,7 +3927,7 @@ mod tests {
         let pool2 = ApiPool::new();
         pool2.sync_from_wb(
             &[crate::api_server::pool::WbSyncAccount {
-                uid: "wb-x".into(), name: String::new(), token: "tk".into(),
+                uid: "wb-x".into(), upstream_uid: String::new(), name: String::new(), token: "tk".into(),
                 domain: String::new(), enterprise_id: String::new(),
                 global_region: false, credits: None, credits_expire_at: None,
                 credits_fetched_at: None, needs_relogin: true,
@@ -3892,6 +3936,19 @@ mod tests {
             &["wb-x".to_string()],
         );
         assert!(pool2.pick_excluding_constrained(&HashSet::new(), None, None).is_none());
+        // 重载后移除旧的空 domain 僵尸条目（避免重复入池与池指纹漂移）
+        pool2.sync_from_wb(
+            &[crate::api_server::pool::WbSyncAccount {
+                uid: "wb-new".into(), upstream_uid: "uuid-new".into(), name: "新号".into(), token: "tk2".into(),
+                domain: "www.codebuddy.cn".into(), enterprise_id: String::new(),
+                global_region: false, credits: Some(10.0), credits_expire_at: None,
+                credits_fetched_at: None, needs_relogin: false,
+                group_id: String::new(),
+            }],
+            &["wb-new".to_string()],
+        );
+        assert_eq!(pool2.status_list().len(), 1, "旧空 domain 条目必须被清除");
+        assert_eq!(pool2.status_list()[0].uid, "wb-new");
     }
 
     #[test]
@@ -4071,6 +4128,7 @@ mod tests {
         pool.sync_from_wb(
             &[crate::api_server::pool::WbSyncAccount {
                 uid: "wb-e".into(),
+                upstream_uid: String::new(),
                 name: "n".into(),
                 token: "tk".into(),
                 domain: "d".into(),

@@ -285,15 +285,13 @@ fn spawn_wb_health_probe(state: Arc<ApiSharedState>) {
             let Some(state) = weak.upgrade() else {
                 return;
             };
-            let picked = state.wb_pool.pick_excluding_constrained(
-                &std::collections::HashSet::new(),
-                None,
-                None,
-            );
-            if let Some(p) = picked {
+            let mut tried = std::collections::HashSet::new();
+            let mut last_err: Option<String> = None;
+            while let Some(p) = state.wb_pool.pick_excluding_constrained(&tried, None, None) {
+                tried.insert(p.uid.clone());
                 match wb_catalog::fetch_and_replace(
                     &state.data_dir,
-                    &p.uid,
+                    p.wb_user_id(),
                     &p.jwt,
                     &p.domain,
                     &p.enterprise_id,
@@ -304,14 +302,23 @@ fn spawn_wb_health_probe(state: Arc<ApiSharedState>) {
                             &state.data_dir,
                             &format!("WB 模型目录动态替换成功: {} 个模型", n),
                         );
+                        last_err = None;
+                        break;
+                    }
+                    Err(e) if e.contains("HTTP 401") => {
+                        last_err = Some(e);
                     }
                     Err(e) => {
-                        crate::fs_utils::app_log(
-                            &state.data_dir,
-                            &format!("WB 模型目录动态替换失败（保持静态兜底）: {}", e),
-                        );
+                        last_err = Some(e);
+                        break;
                     }
                 }
+            }
+            if let Some(e) = last_err {
+                crate::fs_utils::app_log(
+                    &state.data_dir,
+                    &format!("WB 模型目录动态替换失败（保持静态兜底）: {}", e),
+                );
             }
             // buddy-ai（国际版）目录动态抓取（2026-10-15）：GET /v3/config（R-5 锚点，
             // UA 自带 CLI 段下发全量），取 buddy-ai 池任一账号 Bearer 直连——不依赖

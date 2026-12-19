@@ -1108,7 +1108,7 @@ fn race_first_byte(
         let lease = HedgeLease::acquire(&state2, &picked2.uid);
         let creds2 = WbCreds {
             id: picked2.uid.clone(),
-            uid: picked2.uid.clone(),
+            uid: picked2.wb_user_id().to_string(),
             name: String::new(),
             token: picked2.jwt.clone(),
             domain: picked2.domain.clone(),
@@ -1783,7 +1783,7 @@ pub(super) fn run_wb_stream(
         }
         let mut creds = WbCreds {
             id: picked.uid.clone(),
-            uid: picked.uid.clone(),
+            uid: picked.wb_user_id().to_string(),
             name: String::new(),
             token: picked.jwt.clone(),
             domain: picked.domain.clone(),
@@ -2521,7 +2521,7 @@ pub(super) fn run_wb_aggregate_inner(
             }
             let mut creds = WbCreds {
                 id: picked.uid.clone(),
-                uid: picked.uid.clone(),
+                uid: picked.wb_user_id().to_string(),
                 name: String::new(),
                 token: picked.jwt.clone(),
                 domain: picked.domain.clone(),
@@ -3512,7 +3512,7 @@ pub async fn wb_tool_exec_chat(
             *safe_lock(&state.active_uid) = Some(picked.uid.clone());
             let mut creds = WbCreds {
                 id: picked.uid.clone(),
-                uid: picked.uid.clone(),
+                uid: picked.wb_user_id().to_string(),
                 name: String::new(),
                 token: picked.jwt.clone(),
                 domain: picked.domain.clone(),

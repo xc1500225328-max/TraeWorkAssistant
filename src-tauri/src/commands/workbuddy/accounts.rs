@@ -915,10 +915,18 @@ pub(crate) fn wb_upstream_accounts(state: &AppState) -> Vec<crate::api_server::p
         if token.is_empty() {
             continue;
         }
-        let domain = as_str(fs_utils::dig(&rec, &["domain"])).unwrap_or_default();
+        let domain = as_str(fs_utils::dig(&rec, &["domain"]))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "www.codebuddy.cn".to_string());
         let eid = as_str(fs_utils::dig(&rec, &["enterprise_id", "enterpriseId"])).unwrap_or_default();
+        let upstream_uid = if !a.uid.is_empty() {
+            a.uid.clone()
+        } else {
+            as_str(fs_utils::dig(&rec, &["uid"])).unwrap_or_default()
+        };
         out.push(crate::api_server::pool::WbSyncAccount {
             uid: a.id.clone(),
+            upstream_uid,
             name: if a.nickname.is_empty() { a.id.clone() } else { a.nickname.clone() },
             token,
             domain: domain.clone(),

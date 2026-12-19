@@ -244,8 +244,14 @@ pub(crate) fn buddy_ai_upstream_accounts(state: &AppState) -> Vec<crate::api_ser
         }
         let domain = intl_domain_or(as_str(fs_utils::dig(&rec, &["domain"])));
         let eid = as_str(fs_utils::dig(&rec, &["enterprise_id", "enterpriseId"])).unwrap_or_default();
+        let upstream_uid = if !a.uid.is_empty() {
+            a.uid.clone()
+        } else {
+            as_str(fs_utils::dig(&rec, &["uid"])).unwrap_or_default()
+        };
         out.push(crate::api_server::pool::WbSyncAccount {
             uid: a.id.clone(),
+            upstream_uid,
             name: if a.nickname.is_empty() { a.id.clone() } else { a.nickname.clone() },
             token,
             domain,
