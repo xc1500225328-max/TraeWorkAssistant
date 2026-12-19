@@ -312,26 +312,35 @@ fn main() {
         eprintln!("{note}");
     }
 
-    // 旧版计划任务迁移（并存语义）：按旧任务触发时间重建 AIWorkAssistant_DailyCheckin，
-    // 旧任务保留供老应用继续使用；任何一步失败都静默跳过
-    if let Some(note) = commands::misc::try_migrate_legacy_task() {
-        fs_utils::app_log(&state.data_dir, &note);
-    }
-    // 计划任务 /TR 现代化迁移（issue #112）：历史 `cmd /c set … &&` 包裹与豆包 .cmd
-    // 启动器在 Task Scheduler 触发时必弹黑框（cmd.exe 是控制台程序），后台线程一次性
-    // 重建为主 exe 直调（GUI 子系统，无控制台）。部分失败不置位完成标记，下次启动重试。
-    // 后台执行：任务枚举 + 逐任务 XML 查询可达数秒，不阻塞启动（取代原 PS 桥启动器迁移）。
-    // 先延迟 120s 再扫描：迁移链路会 spawn cmd/schtasks 控制台程序，开机自启登录早期
-    // spawn 控制台程序可能撞系统初始化窗口期报 0xc0000142（issue #137 同类风险）；
-    // 迁移有一次性完成标记兜底，失败不置位、下次启动自动重试，故延迟无功能损害
-    {
-        let data_dir = state.data_dir.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_secs(120));
-            if let Some(note) = commands::misc::try_migrate_cmd_wrapped_tasks(&data_dir) {
-                fs_utils::app_log(&data_dir, &note);
-            }
-        });
+    if state::is_isolated_data_dir() {
+        let msg = format!(
+            "隔离数据目录模式已启用（跳过旧版品牌/计划任务迁移）：{}",
+            state.data_dir.display()
+        );
+        fs_utils::app_log(&state.data_dir, &msg);
+        eprintln!("[DEV/ISOLATED] {msg}");
+    } else {
+        // 旧版计划任务迁移（并存语义）：按旧任务触发时间重建 AIWorkAssistant_DailyCheckin，
+        // 旧任务保留供老应用继续使用；任何一步失败都静默跳过
+        if let Some(note) = commands::misc::try_migrate_legacy_task() {
+            fs_utils::app_log(&state.data_dir, &note);
+        }
+        // 计划任务 /TR 现代化迁移（issue #112）：历史 `cmd /c set … &&` 包裹与豆包 .cmd
+        // 启动器在 Task Scheduler 触发时必弹黑框（cmd.exe 是控制台程序），后台线程一次性
+        // 重建为主 exe 直调（GUI 子系统，无控制台）。部分失败不置位完成标记，下次启动重试。
+        // 后台执行：任务枚举 + 逐任务 XML 查询可达数秒，不阻塞启动（取代原 PS 桥启动器迁移）。
+        // 先延迟 120s 再扫描：迁移链路会 spawn cmd/schtasks 控制台程序，开机自启登录早期
+        // spawn 控制台程序可能撞系统初始化窗口期报 0xc0000142（issue #137 同类风险）；
+        // 迁移有一次性完成标记兜底，失败不置位、下次启动自动重试，故延迟无功能损害
+        {
+            let data_dir = state.data_dir.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(120));
+                if let Some(note) = commands::misc::try_migrate_cmd_wrapped_tasks(&data_dir) {
+                    fs_utils::app_log(&data_dir, &note);
+                }
+            });
+        }
     }
     // OAuth 代理直连豁免崩溃残留清理（F-78 批次 2/缺陷13）：上次进程异常退出
     // 未还原 ProxyOverride 时，按标记文件只移除本软件追加的条目（无标记幂等空操作）
@@ -769,6 +778,12 @@ fn main() {
             // issue #46：配置已声明 maximized:true，此处程序化最大化做兜底——
             // 若创建期最大化未生效或状态失同步，启动时强制重建一次
             if let Some(window) = app.get_webview_window("main") {
+                #[cfg(debug_assertions)]
+                if let Ok(title) = window.title() {
+                    if !title.contains("[DEV]") {
+                        let _ = window.set_title(&format!("{title} [DEV]"));
+                    }
+                }
                 if !window.is_maximized().unwrap_or(false) {
                     let _ = window.maximize();
                 }
@@ -801,7 +816,11 @@ fn main() {
 
                     TrayIconBuilder::new()
                         .icon(icon)
-                        .tooltip("AI Work 助手")
+                        .tooltip(if cfg!(debug_assertions) {
+                            "AI Work 助手 [DEV]"
+                        } else {
+                            "AI Work 助手"
+                        })
                         .menu(&menu)
                         .on_tray_icon_event(|tray, event| {
                             if let TrayIconEvent::Click {

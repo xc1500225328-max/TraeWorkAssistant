@@ -5,12 +5,74 @@ use crate::models::Settings;
 
 /// 应用数据目录名（品牌 ai-work-assistant）
 pub const DATA_DIR_NAME: &str = "AIWorkAssistant";
+/// 开发模式默认隔离数据目录名（防止 `npm run tauri dev` 与本机已安装正式版共用 SQLite/Vault）
+pub const DEV_DATA_DIR_NAME: &str = "AIWorkAssistant-dev";
 /// 旧版数据目录名（品牌迁移前为 Trae Work Assistant），启动时自动迁移到新版目录
 pub const LEGACY_DATA_DIR_NAME: &str = "TraeWorkAssistant";
 /// 旧版 bundle identifier（品牌迁移前），其 WebView2 数据目录同样需要迁移
 pub const LEGACY_IDENTIFIER: &str = "com.traework.assistant";
 /// 新版 bundle identifier
 pub const IDENTIFIER: &str = "com.aiwork.assistant";
+
+/// 数据目录环境变量名（主口径，与 commands/oauth.rs 对齐）
+pub const DATA_DIR_ENV: &str = "AIWORK_DATA_DIR";
+/// 历史文档兼容环境变量名（AGENT.md §14 曾记作 AIWORKDATA_DIR）
+pub const LEGACY_DATA_DIR_ENV: &str = "AIWORKDATA_DIR";
+
+/// 纯函数解析应用数据根目录（便于单测，零全局副作用）：
+/// 1. `AIWORK_DATA_DIR` 非空 → 直接作为数据根目录；
+/// 2. `AIWORKDATA_DIR` 非空 → 兼容兜底；
+/// 3. 否则取 `APPDATA` + (`AIWorkAssistant-dev` if `is_dev` else `AIWorkAssistant`)。
+pub(crate) fn resolve_data_dir_with(
+    custom_dir: Option<&str>,
+    legacy_custom_dir: Option<&str>,
+    appdata: Option<&str>,
+    is_dev: bool,
+) -> Result<PathBuf, String> {
+    if let Some(dir) = custom_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(PathBuf::from(dir));
+    }
+    if let Some(dir) = legacy_custom_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(PathBuf::from(dir));
+    }
+    let appdata = appdata
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "无法读取 APPDATA 环境变量".to_string())?;
+    let dir_name = if is_dev {
+        DEV_DATA_DIR_NAME
+    } else {
+        DATA_DIR_NAME
+    };
+    Ok(PathBuf::from(appdata).join(dir_name))
+}
+
+/// 统一数据目录解析入口（全进程单一真相：AppState / fs_utils / oauth 均走此处）。
+pub fn resolve_data_dir() -> Result<PathBuf, String> {
+    let custom = std::env::var(DATA_DIR_ENV).ok();
+    let legacy = std::env::var(LEGACY_DATA_DIR_ENV).ok();
+    let appdata = std::env::var("APPDATA").ok();
+    resolve_data_dir_with(
+        custom.as_deref(),
+        legacy.as_deref(),
+        appdata.as_deref(),
+        cfg!(debug_assertions),
+    )
+}
+
+/// 当前是否处于隔离数据目录模式（dev 构建或显式指定了自定义数据目录环境变量）。
+/// 隔离模式下跳过旧版目录/计划任务迁移，避免干扰本机并存的正式版实例。
+pub fn is_isolated_data_dir() -> bool {
+    if cfg!(debug_assertions) {
+        return true;
+    }
+    [DATA_DIR_ENV, LEGACY_DATA_DIR_ENV].iter().any(|k| {
+        std::env::var(k)
+            .ok()
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+    })
+}
 
 /// 品牌迁移：老版本遗留目录**复制**到新目录（旧目录原地保留，老应用可继续使用，两版可并存）。
 /// 覆盖两处：
@@ -24,6 +86,10 @@ pub const IDENTIFIER: &str = "com.aiwork.assistant";
 /// - 任一步失败静默跳过（下次启动重试），绝不影响本次启动。
 /// 返回迁移结果说明（无迁移时为 None），供启动日志记录。
 pub fn migrate_legacy_dirs() -> Option<String> {
+    // dev 模式或自定义数据目录模式跳过品牌迁移，绝不触碰本机正式版数据/WebView2 目录
+    if is_isolated_data_dir() {
+        return None;
+    }
     let mut notes: Vec<String> = Vec::new();
 
     // 1) 数据目录迁移（复制语义）
@@ -170,10 +236,7 @@ impl AppState {
         // 即 ~/Library/Application Support/AIWorkAssistant；建议本函数按 cfg 分支
         // 取根目录（Windows=APPDATA / macOS=dirs::data_dir()），下游 data_dir
         // 拼接逻辑与 Qoder 域代码零改动
-        let appdata = std::env::var("APPDATA")
-            .map(PathBuf::from)
-            .map_err(|_| "无法读取 APPDATA 环境变量".to_string())?;
-        let data_dir = appdata.join(DATA_DIR_NAME);
+        let data_dir = resolve_data_dir()?;
         std::fs::create_dir_all(&data_dir)
             .map_err(|e| format!("创建数据目录失败: {e}"))?;
 
@@ -647,5 +710,47 @@ mod tests {
         let s3 = st.settings();
         assert!(!s3.doubao_keepalive_enabled, "显式关闭不得被回填重开");
         let _ = std::fs::remove_dir_all(&st.data_dir);
+    }
+
+    #[test]
+    fn resolve_data_dir_prefers_env_and_isolates_dev() {
+        // 1. release 默认落 %APPDATA%\AIWorkAssistant
+        let prod = resolve_data_dir_with(None, None, Some(r"C:\Users\Test\AppData\Roaming"), false)
+            .unwrap();
+        assert_eq!(
+            prod,
+            PathBuf::from(r"C:\Users\Test\AppData\Roaming").join(DATA_DIR_NAME)
+        );
+
+        // 2. dev 模式未指定环境变量时自动隔离到 AIWorkAssistant-dev
+        let dev = resolve_data_dir_with(None, None, Some(r"C:\Users\Test\AppData\Roaming"), true)
+            .unwrap();
+        assert_eq!(
+            dev,
+            PathBuf::from(r"C:\Users\Test\AppData\Roaming").join(DEV_DATA_DIR_NAME)
+        );
+
+        // 3. AIWORK_DATA_DIR 优先级最高（覆盖 dev 与 legacy）
+        let custom = resolve_data_dir_with(
+            Some(r"  E:\CustomData\aiwork  "),
+            Some(r"E:\LegacyData"),
+            Some(r"C:\Users\Test\AppData\Roaming"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(custom, PathBuf::from(r"E:\CustomData\aiwork"));
+
+        // 4. 空白主变量回退兼容旧变量 AIWORKDATA_DIR
+        let legacy = resolve_data_dir_with(
+            Some("   "),
+            Some(r"E:\LegacyData"),
+            Some(r"C:\Users\Test\AppData\Roaming"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(legacy, PathBuf::from(r"E:\LegacyData"));
+
+        // 5. 全部缺失时报错
+        assert!(resolve_data_dir_with(None, None, Some("  "), false).is_err());
     }
 }

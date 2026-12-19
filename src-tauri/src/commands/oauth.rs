@@ -76,24 +76,10 @@ fn default_exchange_url() -> String {
     OAUTH_EXCHANGE_URL.to_string()
 }
 
-/// OAuth 域外置资源根目录解析：`AIWORK_DATA_DIR` 环境变量优先（已设置且非空 →
-/// 直接作为应用数据目录，conf/、certs/、logs/ 均在其下；容器/自定义部署挂载点），
-/// 未设置回退 `%APPDATA%` + DATA_DIR_NAME（Windows 桌面行为不变）；两者皆不可得
-/// 返回 None。
-// 审查修复（外置 OAuth 目录）：原 oauth_client 与 exchange_agent 两处恒读 %APPDATA%，
-// Docker 容器内 APPDATA 恒空 → 外置 oauth_client.json / 本地 CA 永远读不到且无日志；
-// 现抽本函数统一两处口径（AIWORK_DATA_DIR 优先），回落路径行为不变。
-// 注意：state.rs::new 仍只读 APPDATA，本函数仅覆盖 OAuth 域这两处调用
+/// OAuth 域外置资源根目录解析：直接复用 `state::resolve_data_dir()` 统一口径
+/// （`AIWORK_DATA_DIR` / `AIWORKDATA_DIR` 优先，未设置回退 `%APPDATA%` + 正式/开发目录名）。
 fn oauth_data_root() -> Option<std::path::PathBuf> {
-    if let Ok(dir) = std::env::var("AIWORK_DATA_DIR") {
-        let dir = dir.trim();
-        if !dir.is_empty() {
-            return Some(std::path::PathBuf::from(dir));
-        }
-    }
-    std::env::var("APPDATA")
-        .ok()
-        .map(|d| std::path::PathBuf::from(d).join(crate::state::DATA_DIR_NAME))
+    crate::state::resolve_data_dir().ok()
 }
 
 /// 读取外置 OAuth 客户端配置（全局一次；缺失/损坏回退默认值）

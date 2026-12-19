@@ -32,8 +32,8 @@ pub fn read_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
 /// 审查修复：改为公开，供无 data_dir 上下文的一次性降级观测
 /// （如 Qoder 原生风控身份解析失败时落 app.log）。
 pub fn app_log_default(msg: &str) {
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        app_log(&PathBuf::from(appdata).join(crate::state::DATA_DIR_NAME), msg);
+    if let Ok(dir) = crate::state::resolve_data_dir() {
+        app_log(&dir, msg);
     }
 }
 
