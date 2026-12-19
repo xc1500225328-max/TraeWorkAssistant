@@ -72,7 +72,7 @@ dependencies = [
 
 [[package]]
 name = "ai-work-assistant"
-version = "3.11.1"
+version = "3.12.0"
 dependencies = [
  "aes",
  "aes-gcm",

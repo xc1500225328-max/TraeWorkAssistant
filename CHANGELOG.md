@@ -6,6 +6,34 @@
 
 ---
 
+## [3.12.0] · 2026-12-20 · 小浣熊与 MiniMax 资源调度升级、环境配置页与代理/网关稳定性修复
+
+### 新功能
+
+- **商汤小浣熊（Raccoon）资源调度全面升级 + 新增「环境配置」页**：
+  - `RaccoonApiService.tsx` 补齐池实时健康指标行（上游状态 / 健康账号 / 冷却异常 / 今日活跃与请求）、账号池实时状态与单号入池开关（含 `PoolHealthBadges` 与带确认弹框的一键清除冷却）、调度参数热更新（策略 / 单号并发上限 0–32 / 池级保留积分及跟随全局），以及模型目录搜索过滤与一键复制接入片段（`raccoon/模型名`）。
+  - 新增 `RaccoonSettings.tsx` 与后端 `raccoon_settings` 持久化及 4 项后台定时任务：定时设备心跳保活（1–24h 可配 + 立即全员心跳）、积分余额定时刷新、模型目录每日定时同步、每日积分待领巡检提醒（合规只读，不绕过滑块验证码）与诊断落盘开关。
+- **MiniMax Code 资源调度全面升级 + 新增「环境配置」页**：
+  - `MiniMaxApiService.tsx` 对齐小浣熊与 CodeArts 完整布局：实时池指标、账号区标与健康徽标、单号入池与清除冷却、策略/并发/保留积分热生效、模型搜索与一键复制接入片段（`minimax/模型名`）。
+  - 新增 `MiniMaxSettings.tsx` 与后端 `minimax_settings` 持久化及 4 项后台定时任务：自动每日签到、OAuth 凭证定时续期（含立即全员刷新 Token）、积分余额定时刷新、模型目录每日定时同步与诊断落盘开关。
+  - 全局调度策略与保留积分变更时同步热更新小浣熊与 MiniMax 池（「跟随全局」免重启即时生效）。
+
+### 修复加强
+
+- **MITM 根证书指纹精确核验 & `CertificateUnknown` 自动直通降级**：
+  - `device_proxy/ca.rs` 新增 `installed_in_windows_root_matching`，逐字节校验 Windows 受信任根中的 `TraeDeviceProxyCA` 与当前落盘 `certs/ca.cer` 一致性，消除本地重建 CA 后系统仍残存旧同名 CA 却误报「已安装 ✅」导致豆包/Trae 全部 TLS 失败的问题。
+  - `device_proxy/mod.rs` 将 `CertificateUnknown` / `UnknownCA` / `BadCertificate` 纳入自适应证书锁定降级样本，证书不受信或锁定域名达到阈值后自动转透明直通，不再死循环拦截。
+- **Trae 瞬态限流短冷却与单号并发短排队**：
+  - `api_server/routes.rs` 对 Trae 流内瞬态限流（`exceeded the rate limit` / `请稍后重试`）改用 8 秒短让位冷却替代 60 秒整号硬冻，并在全忙降级命中同号超并发前增加最多 6 秒槽位等待，降低 2 账号小池在 DSH 双并发下秒变 `503 no healthy account` 的概率。
+- **Buddy OAuth / WB 池 / 目录同步与 DSH 指纹清洗修复**：
+  - `oauth.rs` 补写 `domain` 与真实 `uid`；`pool.rs::sync_from_wb` 全量清理旧条目消除僵尸残留；`wb_catalog_sync` 与启动目录拉取在 HTTP 401 时自动换号重试并给出重登提示；`wb_payload.rs` 补充 DSH Connector 与 `desktop-dashboard` MCP 工具及参数描述清洗规则。
+
+### 验证
+
+- `cargo test`（1,626 通过 / 0 失败 / 22 忽略）、`tsc && vite build` 零错误、`vitest` 104/104 通过、`cargo build --release` 通过。
+
+---
+
 ## [3.11.1] · 2026-12-19 · 补齐 API Keys 调度配置、资源总览与用量统计中的 MiniMax / 小浣熊全套入口
 
 ### 修复加强
