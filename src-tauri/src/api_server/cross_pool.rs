@@ -1,28 +1,6 @@
-//! F-81：执行期跨池重试编排（第一期：流式三池）
-//!
-//! 池内取号耗尽（轮换耗尽收尾，必然未发出任何上游数据帧——已流出数据后的失败
-//! 走就地收尾不进耗尽分支）时，按调度时点收集的健康候选链把剩余流生命周期
-//! 移交给下一池。guard 按值移交：下一池取号成功时 bind_account 自动解绑旧绑
-//! 新（wb_route 先例），全部耗尽时 Drop 兜底释放。
-//!
-//! 第一期范围：Buddy/BuddyAi ↔ Qoder 双向 + Trae 耗尽 → Buddy/Qoder；
-//! Trae 作为移交目标（wb→trae / qoder→trae）待 Trae 流核心抽出后接入
-//! （见 backlog F-81 第一期范围说明），Custom 池组内已有多上游冗余不参与移交。
-//!
-//! PR1（feat/auto-pool-transfer）复评结论：Trae 流核心（routes::stream_chat 的
-//! 逐请求线程管线：取号轮换 / 11128 指纹清洗 / 竞速对冲 / 分级重试与预算均内联
-//! 在 ~700 行单函数内）未参数化为可复用的「run_trae_stream(cand, rest)」入口，
-//! 抽出属大重构（PR1 范围禁止）——故维持既有行为：Trae/Custom 目标跳过并继续
-//! 后续候选；Trae 作为**发起方**（trae → buddy/qoder/codearts）不受影响。
-//!
-//! 审查 A-5/H-1：`encoded` 工具名集合（Responses 协议 wb 侧 namespace 编码名）
-//! 随执行链全链透传（wb_stream_chat/run_wb_stream → continue_stream_on_next_pool
-//! → Qoder 分支 → run_qoder_stream → try_cross_pool → 回 wb 分支）。集合由 wb
-//! 受理 Responses 时收集（routes.rs encoded_tool_names）；各协议直受理入口传空集。
-//! 当前透传链不可达（防御性预留）：Responses 流式入口 routes.rs responses_api 以
-//! 空移交链调用 wb_stream_chat，移交链恒空、集合恒不参与，零行为变化。未来
-//! Responses 接入 dispatch 建链时集合随链生效：回程投影按集合成员把编码名还原为
-//! {name, namespace} 双字段（issue #93 Codex 契约），无需再改执行链签名。
+//! F-81：流式执行期跨池移交。仅池内轮换耗尽且未发业务帧时进入。
+//! 候选链由调度一次生成，每次只传剩余后缀。guard 随流移交，下一池取号时
+//! 重绑账号，链耗尽时 Drop 释放。Responses 专属 WB，Custom 组内自冗余。
 
 use super::dispatch::{PoolCandidate, TargetPool};
 use super::routes::Protocol;
@@ -43,31 +21,74 @@ fn log_cross_pool(
     ));
 }
 
-/// WB 池 body 预处理（对齐 handler 分派段：effort 提示注入）
-fn prepare_wb_body(
-    shared: &std::sync::Arc<super::ApiSharedState>,
-    head: &PoolCandidate,
-    body_vec: &[u8],
-) -> Vec<u8> {
-    let explicit = serde_json::from_slice::<serde_json::Value>(body_vec)
-        .ok()
-        .and_then(|v| v.get("reasoning_effort").and_then(|x| x.as_str()).map(|_| ()))
-        .is_some();
-    let hint = super::routes::effective_effort_hint(shared, head.effort_hint.clone(), explicit);
-    super::routes::apply_effort_hint(body_vec.to_vec(), hint)
+/// 保留协议转换后、各池注入前的内部请求。Anthropic 的 thinking 在转换时
+/// 会丢失，显式档位须从入口单独携带。Bytes 共享原文，换池时只重建当前池体。
+#[derive(Clone)]
+pub(super) struct StreamBody {
+    original: bytes::Bytes,
+    pub(super) current: bytes::Bytes,
+    requested_model: String,
+    explicit_effort: Option<String>,
 }
 
-/// 把剩余流生命周期移交给下一候选池。`from` 为移交发起方池标签（日志用）。
-/// 返回 false = 剩余候选中无第一期支持的池（Trae/Custom 目标被跳过后无可用候选），
-/// 调用方继续原错误帧收尾。
-/// 审查 P1 修复：Trae/Custom 目标候选被跳过后继续尝试链上其余候选
-///（原实现直接 return false 会吞掉后续 wb/qoder 候选，如链=[trae, qoder]）。
+impl StreamBody {
+    pub(super) fn new(body: Vec<u8>, model: &str, explicit_effort: Option<String>) -> Self {
+        let original = bytes::Bytes::from(body);
+        Self {
+            current: original.clone(),
+            original,
+            requested_model: model.to_owned(),
+            explicit_effort,
+        }
+    }
+
+    pub(super) fn for_pool(
+        &self,
+        state: &super::ApiSharedState,
+        cand: &PoolCandidate,
+    ) -> Self {
+        let current = match cand.pool {
+            TargetPool::Buddy | TargetPool::BuddyAi => {
+                let hint = super::routes::effective_effort_hint(
+                    state, cand.effort_hint.clone(), self.explicit_effort.is_some(),
+                );
+                if hint.is_some() {
+                    super::wb_model_route::inject_effort_hint(&self.original, &hint).into()
+                } else {
+                    self.original.clone()
+                }
+            }
+            TargetPool::Trae => super::routes::prepare_trae_body(
+                state, &self.original, &self.requested_model, self.explicit_effort.clone(), cand,
+            ),
+            _ => self.original.clone(),
+        };
+        Self { current, ..self.clone() }
+    }
+}
+
+/// 跳过不支持当前协议的候选，返回目标和严格缩短的剩余链。
+fn next_candidate(
+    next: &[PoolCandidate],
+    proto: Protocol,
+) -> Option<(&PoolCandidate, &[PoolCandidate])> {
+    next.iter().enumerate().find_map(|(i, cand)| {
+        let supported = match cand.pool {
+            TargetPool::Buddy | TargetPool::BuddyAi => true,
+            TargetPool::Trae | TargetPool::Qoder | TargetPool::CodeArts => proto != Protocol::Responses,
+            TargetPool::Custom => false,
+        };
+        supported.then(|| (cand, &next[i + 1..]))
+    })
+}
+
+/// true 表示目标池已接管终态记账和发帧，发起方必须立即返回。
 #[allow(clippy::too_many_arguments)]
-pub fn continue_stream_on_next_pool(
+pub(super) fn continue_stream_on_next_pool(
     shared: &std::sync::Arc<super::ApiSharedState>,
     from: &str,
     next: &[PoolCandidate],
-    body_vec: &[u8],
+    request: &StreamBody,
     proto: Protocol,
     key_id: &str,
     chat_id: &str,
@@ -76,61 +97,75 @@ pub fn continue_stream_on_next_pool(
     encoded: &std::collections::HashSet<String>,
     start_ts: std::time::Instant,
 ) -> bool {
-    for (i, cand) in next.iter().enumerate() {
-        let rest = &next[i + 1..];
-        match cand.pool {
-            TargetPool::Buddy | TargetPool::BuddyAi => {
-                log_cross_pool(shared, from, cand);
-                let body = prepare_wb_body(shared, cand, body_vec);
-                let view =
-                    super::wb_route::WbView::new(shared.clone(), cand.pool == TargetPool::BuddyAi);
-                super::wb_route::run_wb_stream(
-                    &view,
-                    &body,
-                    &cand.model,
-                    proto,
-                    key_id,
-                    chat_id,
-                    tx,
-                    start_ts,
-                    guard,
-                    encoded,
-                    rest,
-                );
-                return true;
-            }
-            TargetPool::Qoder => {
-                log_cross_pool(shared, from, cand);
-                super::qoder_route::run_qoder_stream(
-                    shared,
-                    body_vec,
-                    &cand.model,
-                    proto,
-                    key_id,
-                    chat_id,
-                    tx,
-                    start_ts,
-                    guard,
-                    encoded,
-                    rest,
-                );
-                return true;
-            }
-            // 阶段2：CodeArts 跨池移交——复用与 qoder 同构的流式执行核心
-            TargetPool::CodeArts => {
-                log_cross_pool(shared, from, cand);
-                let chat_id = format!("chatcmpl-{}", std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0));
-                super::codearts_route::run_codearts_stream(
-                    shared, body_vec, &cand.model, proto, key_id, &chat_id, tx,
-                    start_ts, guard,
-                );
-                return true;
-            }
-            // 第一期暂不支持（Trae 流核心为 solo 线程管线，抽出属大重构——PR1
-            // 复评结论见模块头注释；Custom 组内自冗余）：跳过该候选、继续后续候选
-            TargetPool::Trae | TargetPool::Custom => {}
+    let Some((cand, rest)) = next_candidate(next, proto) else {
+        return false;
+    };
+    if tx.is_closed() {
+        return false;
+    }
+    let body = request.for_pool(shared, cand);
+    if tx.is_closed() {
+        return false;
+    }
+    log_cross_pool(shared, from, cand);
+    match cand.pool {
+        TargetPool::Buddy | TargetPool::BuddyAi => {
+            let view = super::wb_route::WbView::new(shared.clone(), cand.pool == TargetPool::BuddyAi);
+            super::wb_route::run_wb_stream(
+                &view, &body, &cand.model, proto, key_id, chat_id, tx, start_ts, guard, encoded, rest,
+            );
+        }
+        TargetPool::Trae => super::routes::run_trae_stream(
+            shared, &body, &cand.model, proto, key_id, chat_id, tx, start_ts, guard, encoded, rest,
+        ),
+        TargetPool::Qoder => super::qoder_route::run_qoder_stream(
+            shared, &body, &cand.model, proto, key_id, chat_id, tx, start_ts, guard, encoded, rest,
+        ),
+        TargetPool::CodeArts => super::codearts_route::run_codearts_stream(
+            shared, &body, &cand.model, proto, key_id, chat_id, tx, start_ts, guard, encoded, rest,
+        ),
+        TargetPool::Custom => unreachable!("Custom 不参与跨池移交"),
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn candidate(pool: TargetPool) -> PoolCandidate {
+        PoolCandidate {
+            pool,
+            model: "glm-5.3".into(),
+            effort_hint: None,
+            max_mode_hint: false,
         }
     }
-    false
+
+    #[test]
+    fn responses_skips_trae_and_continues_to_wb() {
+        use TargetPool::*;
+        let chain = [Trae, Custom, Qoder, CodeArts, BuddyAi, Buddy].map(candidate);
+        let (target, rest) = next_candidate(&chain, Protocol::Responses).unwrap();
+        assert_eq!(target.pool, BuddyAi);
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].pool, Buddy);
+        assert!(next_candidate(&chain[..4], Protocol::Responses).is_none());
+    }
+
+    #[test]
+    fn handoff_consumes_each_candidate_once() {
+        use TargetPool::*;
+        let chain = [Buddy, Custom, Trae, Qoder, CodeArts].map(candidate);
+        for proto in [Protocol::OpenAi, Protocol::Anthropic, Protocol::OpenAiText] {
+            let mut next = chain.as_slice();
+            for (pool, remaining) in [(Buddy, 4), (Trae, 2), (Qoder, 1), (CodeArts, 0)] {
+                let (target, rest) = next_candidate(next, proto).unwrap();
+                assert_eq!(target.pool, pool);
+                assert_eq!(rest.len(), remaining);
+                next = rest;
+            }
+            assert!(next_candidate(next, proto).is_none());
+        }
+    }
 }

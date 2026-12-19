@@ -321,6 +321,8 @@ pub struct PoolCandidate {
     pub pool: TargetPool,
     pub model: String,
     pub effort_hint: Option<String>,
+    /// 与首选池共用调度时的后缀判定，避免把真实模型名的 -max 当作入口。
+    pub max_mode_hint: bool,
 }
 
 /// 回退原因（供 warn 日志）
@@ -1077,6 +1079,7 @@ pub fn resolve_target(
                             pool: p,
                             model: final_model_for(p, &sources, model),
                             effort_hint: effort_for(p, &sources),
+                            max_mode_hint: max_mode_for(p, &sources),
                         });
                     }
                 }
@@ -1175,6 +1178,7 @@ pub fn resolve_target(
                             pool,
                             model: final_model_for(pool, &sources, model),
                             effort_hint: effort_for(pool, &sources),
+                            max_mode_hint: max_mode_for(pool, &sources),
                         });
                     }
                     continue;

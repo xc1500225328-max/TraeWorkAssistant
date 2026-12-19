@@ -1132,12 +1132,11 @@ fn internal_error_response() -> Response {
 }
 
 /// CodeArts 流式对话（routes.rs 各协议端点 TargetPool::CodeArts 分支调用）。
-/// 签名与 qoder_route::qoder_stream_chat 完全一致（encoded/fallback 仅透传，
-/// CodeArts 自身不消费编码工具名；fallback 未接线，保留参数以统一签名）。
+/// 与 Qoder 同构，编码工具名和剩余候选随流透传。
 #[allow(clippy::too_many_arguments)]
-pub fn codearts_stream_chat(
+pub(super) fn codearts_stream_chat(
     state: Arc<ApiSharedState>,
-    body_vec: Vec<u8>,
+    request: super::cross_pool::StreamBody,
     model: String,
     start_ts: Instant,
     proto: Protocol,
@@ -1146,7 +1145,6 @@ pub fn codearts_stream_chat(
     encoded: HashSet<String>,
     fallback: Vec<super::dispatch::PoolCandidate>,
 ) -> Response {
-    let _ = (&encoded, &fallback); // 精简版暂不消费，保留签名统一
     let (tx, rx) = tokio::sync::mpsc::channel(64);
     super::stream_runtime().spawn_blocking(move || {
         let chat_id = chat_id_for(proto);
@@ -1169,7 +1167,7 @@ pub fn codearts_stream_chat(
                 }
             });
         }
-        run_codearts_stream(&state, &body_vec, &model, proto, &key_id, &chat_id, &tx, start_ts, guard);
+        run_codearts_stream(&state, &request, &model, proto, &key_id, &chat_id, &tx, start_ts, guard, &encoded, &fallback);
     });
     let stream = ReceiverStream::new(rx);
     Response::builder()
@@ -1182,9 +1180,9 @@ pub fn codearts_stream_chat(
 
 /// 流式执行核心
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run_codearts_stream(
+pub(super) fn run_codearts_stream(
     state: &Arc<ApiSharedState>,
-    body_vec: &[u8],
+    request: &super::cross_pool::StreamBody,
     model: &str,
     proto: Protocol,
     key_id: &str,
@@ -1192,7 +1190,10 @@ pub(crate) fn run_codearts_stream(
     tx: &tokio::sync::mpsc::Sender<Result<bytes::Bytes, std::io::Error>>,
     start_ts: Instant,
     mut guard: InflightGuard,
+    encoded: &HashSet<String>,
+    fallback: &[super::dispatch::PoolCandidate],
 ) {
+    let body_vec = request.current.as_ref();
     let key_name = super::api_keys::key_name_for(&state.data_dir, key_id);
     let peek = parse_body_once(body_vec);
     let _stage = stage_of(&peek);
@@ -1208,6 +1209,8 @@ pub(crate) fn run_codearts_stream(
         let msg = format!("model {model} not in CodeArts catalog");
         state.logger.log_request("codearts", "POST", proto.log_path(), model, true, 404, "-",
             start_ts.elapsed().as_millis() as u64, &key_name, "", Some(&msg));
+        state.record_usage_codearts(model, "-", key_id, false, true,
+            start_ts.elapsed().as_millis() as u64, 0, 0, None, &session_ctx);
         send_stream_error(tx, proto, 404, &msg);
         return;
     };
@@ -1252,6 +1255,11 @@ pub(crate) fn run_codearts_stream(
     // 修复前一律 503，客户端把瞬时限流当成网关故障无限重试同一条请求。
     let mut exhausted_status: i64 = 503;
     loop {
+        if tx.is_closed() {
+            state.record_usage_codearts(model, "-", key_id, false, true,
+                start_ts.elapsed().as_millis() as u64, 0, 0, None, &session_ctx);
+            return;
+        }
         // 首轮优先粘性账号（busy 自动让位并记录 [SCHED]），其后按常规调度
         let picked = if tried.is_empty() {
             sticky_uid.as_ref().and_then(|(uid, explicit)| {
@@ -1274,11 +1282,20 @@ pub(crate) fn run_codearts_stream(
             // 定位不到。补上本轮真正试过的账号名。
             let detail = format!("{last_err}{}", tried_note(&attempted));
             escalate_rate_limit_if_exhausted(model, rate_limited_hits);
-            state.record_usage_codearts(model, "-", key_id, false, true,
-                start_ts.elapsed().as_millis() as u64, 0, 0, None, &session_ctx);
             state.logger.log_request("codearts", "POST", proto.log_path(), model, true,
                 exhausted_status as u16, "-", start_ts.elapsed().as_millis() as u64,
                 &key_name, "", Some(&detail));
+            // 只有未下发业务帧的取号耗尽才到这里。移交成功由接收池记终态。
+            if !fallback.is_empty() && !tx.is_closed()
+                && super::cross_pool::continue_stream_on_next_pool(
+                    state, "codearts", fallback, request, proto, key_id, chat_id, tx,
+                    guard, encoded, start_ts,
+                )
+            {
+                return;
+            }
+            state.record_usage_codearts(model, "-", key_id, false, true,
+                start_ts.elapsed().as_millis() as u64, 0, 0, None, &session_ctx);
             send_stream_error(tx, proto, exhausted_status, &detail);
             return;
         };
@@ -1468,18 +1485,15 @@ pub(crate) fn run_codearts_stream(
             // 消费完行源，此后名额不再承载推理；排队退避等路径不再占用对冲名额）
             drop(hedge_slot);
             // 胜者行源读错误（h2 RST 等掐断）合并进错误归因
-            let cut = super::transport_cut_from_slot(&read_slot);
-            let error_info = match (cut, error_info) {
-                (Some(cut), None) => Some(cut),
-                (Some(cut), Some((c, m))) if super::is_empty_completion(c, &m) => Some(cut),
-                (_, other) => other,
-            };
+            let error_info = super::wb_route::merge_transport_cut_info(error_info, &read_slot);
             let duration_ms = start_ts.elapsed().as_millis() as u64;
             let ok = error_info.is_none() && !failed_inline;
             let (pt, ct) = up_usage.as_ref().map(wb_sse::u64_pair).unwrap_or((0, 0));
-            // 记账按生效账号（对冲接管时为 win_uid，不能记到主账号头上）
-            state.record_usage_codearts(&model, &win_uid, key_id, ok, true,
-                duration_ms, pt, ct, None, &session_ctx);
+            // 换号、排队重试均是中间态。成功、已流出或已透传失败才在这里落账。
+            if ok || sent_any || failed_inline {
+                state.record_usage_codearts(model, &win_uid, key_id, ok, true,
+                    duration_ms, pt, ct, None, &session_ctx);
+            }
             if ok {
                 state.codearts_pool.note_success(&win_uid);
                 clear_model_failure(model);
@@ -1501,6 +1515,19 @@ pub(crate) fn run_codearts_stream(
                 return;
             }
             if let Some((code, msg)) = error_info {
+                // 掐断先于错误分类，不能把网络故障算作空完成或账号故障。
+                if super::is_transport_cut(code, &msg) {
+                    state.logger.log_request("codearts", "POST", proto.log_path(), model, true,
+                        502, &win_uid, duration_ms, &key_name, &state.codearts_pool.name_of(&win_uid),
+                        Some(&super::transport_cut_note_sent(&msg, sent_any)));
+                    if sent_any {
+                        return;
+                    }
+                    exhausted_status = 502;
+                    last_err = super::transport_cut_note(&msg);
+                    attempted.push(state.codearts_pool.name_of(&win_uid));
+                    break;
+                }
                 // 归因按真实错误码分轨（并发上限 / 请求级错误不冷却账号）：
                 // 修复前一律 Server → 账号熔断 30 分钟 → 整池 no_healthy_account
                 let detail = format!("{code} {msg}");
@@ -1564,6 +1591,16 @@ pub(crate) fn run_codearts_stream(
                             Err((st, body)) => {
                                 // 重发在 HTTP 层失败：按既有归因收尾，落回外层换号
                                 let (cs, k) = codearts_failure(st, &body);
+                                if matches!(retry_decision(st, &body, 0), RetryAction::Fatal) {
+                                    let msg = format!("upstream {st} error: {}", body.chars().take(300).collect::<String>());
+                                    state.record_usage_codearts(model, &win_uid, key_id, false, true,
+                                        start_ts.elapsed().as_millis() as u64, 0, 0, None, &session_ctx);
+                                    state.logger.log_request("codearts", "POST", proto.log_path(), model, true,
+                                        cs, &win_uid, start_ts.elapsed().as_millis() as u64, &key_name,
+                                        &state.codearts_pool.name_of(&win_uid), Some(&msg));
+                                    send_stream_error(tx, proto, cs as i64, &msg);
+                                    return;
+                                }
                                 note_failure(state, model, &win_uid, k, Some(&body));
                                 set_last_error(state, format!(
                                     "codearts uid={} model={} status={} body={}",
@@ -1608,6 +1645,17 @@ pub(crate) fn run_codearts_stream(
                         client_status, &win_uid, duration_ms, &key_name,
                         &state.codearts_pool.name_of(&win_uid), Some(&text));
                     send_stream_error(tx, proto, client_status as i64, &text);
+                    return;
+                }
+
+                // 请求级流内错误不进入轮换，否则会在耗尽时错误移交。
+                if kind == ErrKind::None {
+                    state.record_usage_codearts(model, &win_uid, key_id, false, true,
+                        duration_ms, pt, ct, None, &session_ctx);
+                    state.logger.log_request("codearts", "POST", proto.log_path(), model, true,
+                        client_status, &win_uid, duration_ms, &key_name,
+                        &state.codearts_pool.name_of(&win_uid), Some(&msg));
+                    send_stream_error(tx, proto, client_status as i64, &msg);
                     return;
                 }
 

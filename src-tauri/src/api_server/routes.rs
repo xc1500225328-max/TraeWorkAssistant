@@ -11,6 +11,7 @@ use axum::{Extension, Json};
 use serde_json::{json, Value};
 use tokio_stream::wrappers::ReceiverStream;
 
+use super::cross_pool::StreamBody;
 use super::custom_route;
 use super::dispatch::{self, DispatchError, TargetPool};
 use super::efforts;
@@ -335,15 +336,15 @@ const TRAE_MAX_MODE_FIELD: &str = "is_max_mode";
 /// payload 层（prepare_llm_chat_body）为透传+增补模式，注入字段直达上游。
 /// 注入结果落 app.log（issue #38-5：is_max_mode 是否注入此前无任何痕迹，
 /// 无法区分「注入被拒」与「后缀未剥离」）
-fn inject_trae_outbound(
+fn inject_trae_outbound<B: AsRef<[u8]> + From<Vec<u8>>>(
     data_dir: &std::path::Path,
-    body_vec: Vec<u8>,
+    body_vec: B,
     wire: Option<String>,
     max_mode_hint: bool,
     ctx_max: bool,
     requested_model: &str,
     model: &str,
-) -> Vec<u8> {
+) -> B {
     // Trae 页「长上下文」开关（context_window::trae_wants_max）与 `-max` 入口为「或」关系：
     // 开关只能开启、不关闭显式 -max；同受 Max Mode 支持表门控
     let inject_max = (max_mode_hint || ctx_max)
@@ -352,7 +353,7 @@ fn inject_trae_outbound(
     if wire.is_none() && !inject_max && !rewrite_model {
         return body_vec;
     }
-    match serde_json::from_slice::<Value>(&body_vec) {
+    match serde_json::from_slice::<Value>(body_vec.as_ref()) {
         Ok(Value::Object(mut obj)) => {
             if rewrite_model {
                 obj.insert("model".into(), json!(model));
@@ -374,7 +375,7 @@ fn inject_trae_outbound(
                     ctx_max,
                 ),
             );
-            serde_json::to_vec(&obj).unwrap_or(body_vec)
+            serde_json::to_vec(&obj).map(B::from).unwrap_or(body_vec)
         }
         _ => body_vec,
     }
@@ -1384,6 +1385,10 @@ pub async fn chat_completions(
             &state, e, Protocol::OpenAi, &model, stream, &key_str,
             start_ts.elapsed().as_millis() as u64,
         ),
+        Ok(r) if stream && r.pool != TargetPool::Custom => dispatch_stream(
+            state_clone, StreamBody::new(body_vec, &model, peek.get("reasoning_effort").and_then(Value::as_str).map(str::to_owned)),
+            r, start_ts, Protocol::OpenAi, key_str, guard,
+        ),
         Ok(r) => match r.pool {
             // buddy-ai（阶段 2）：与 Buddy 档共用执行内核，视图按池分流
             // 审查修复备案：/v1/chat 与 /v1/responses 的 Intl 分流存在已知不对称——
@@ -1397,29 +1402,15 @@ pub async fn chat_completions(
                 let hint = effective_effort_hint(&state, r.effort_hint, explicit);
                 let body_vec = apply_effort_hint(body_vec, hint);
                 let buddy_ai = r.pool == TargetPool::BuddyAi;
-                // issue #213 S6 伪流式分流：开关开时走聚合内核合成 SSE（断流/空完成
-                // 全可无损换号重试），耗尽走跨池兜底移交
-                if stream && state.pseudo_stream_on(buddy_ai) {
-                    return wb_route::wb_pseudo_stream(state_clone, buddy_ai, body_vec, r.model, start_ts, Protocol::OpenAi, key_str, guard, std::collections::HashSet::new(), r.fallback_chain);
-                }
-                if stream {
-                    return wb_route::wb_stream_chat(state_clone, buddy_ai, body_vec, r.model, start_ts, Protocol::OpenAi, key_str, guard, std::collections::HashSet::new(), r.fallback_chain);
-                }
                 return wb_route::wb_aggregate_chat(state_clone, buddy_ai, body_vec, r.model, stream, start_ts, Protocol::OpenAi, key_str, guard, std::collections::HashSet::new()).await;
             }
             TargetPool::Qoder => {
                 // Qoder 上游（p3-3）：请求体由执行路径按目录条目构造（agent 信封），
                 // 无 effort/后缀预处理（思考档位由 resolve_thinking 按条目解析）
-                if stream {
-                    return super::qoder_route::qoder_stream_chat(state_clone, body_vec, r.model, start_ts, Protocol::OpenAi, key_str, guard, std::collections::HashSet::new(), r.fallback_chain);
-                }
                 return super::qoder_route::qoder_aggregate_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::OpenAi, key_str, guard).await;
             }
             TargetPool::CodeArts => {
                 // CodeArts 上游（阶段2）：AK/SK 签名推理，OpenAI 兼容 SSE
-                if stream {
-                    return super::codearts_route::codearts_stream_chat(state_clone, body_vec, r.model, start_ts, Protocol::OpenAi, key_str, guard, std::collections::HashSet::new(), r.fallback_chain);
-                }
                 return super::codearts_route::codearts_aggregate_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::OpenAi, key_str, guard).await;
             }
             TargetPool::Trae => {
@@ -1434,16 +1425,7 @@ pub async fn chat_completions(
                 let body_vec = inject_trae_outbound(
                     &state.data_dir, body_vec, wire, r.max_mode_hint, ctx_max, &model, &r.model,
                 );
-                // issue #241 伪流式分流：开关开时走 Trae 聚合内核合成 SSE
-                //（流内 4054/断流/空完成全部可无损换号重试）
-                if stream && state.trae_pseudo_stream.load(std::sync::atomic::Ordering::Relaxed) {
-                    return trae_pseudo_stream_chat(state_clone, body_vec, r.model, start_ts, Protocol::OpenAi, key_str, guard, r.fallback_chain);
-                }
-                if stream {
-                    stream_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::OpenAi, key_str, guard, r.fallback_chain)
-                } else {
-                    aggregate_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::OpenAi, key_str, guard).await
-                }
+                aggregate_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::OpenAi, key_str, guard).await
             }
             TargetPool::Custom => {
                 // 自定义上游组执行（P2）：同名多条 = 上游组，组内加权轮询+轮换；
@@ -1602,11 +1584,15 @@ pub async fn responses_api(
     // issue #213 S6 伪流式分流：开关开时走聚合内核合成 SSE（断流/空完成全可无损
     // 换号重试）；encoded 集合同传（Responses 合成 delta 需排除已编码工具名）。
     // 注：wb_tool_exec_chat 路径不走伪流式分流（内部已是非流式聚合 + 合成 SSE）
-    if stream && state.pseudo_stream_on(buddy_ai) {
-        return wb_route::wb_pseudo_stream(state_clone, buddy_ai, body_vec, resolved_model, start_ts, Protocol::Responses, key_str, guard, encoded_tools, Vec::new());
-    }
     if stream {
-        wb_route::wb_stream_chat(state_clone, buddy_ai, body_vec, resolved_model, start_ts, Protocol::Responses, key_str, guard, encoded_tools, Vec::new())
+        let run = if state.pseudo_stream_on(buddy_ai) {
+            wb_route::wb_pseudo_stream
+        } else {
+            wb_route::wb_stream_chat
+        };
+        let request = StreamBody::new(body_vec, &resolved_model, None);
+        run(state_clone, buddy_ai, request, resolved_model, start_ts, Protocol::Responses,
+            key_str, guard, encoded_tools, Vec::new())
     } else {
         wb_route::wb_aggregate_chat(state_clone, buddy_ai, body_vec, resolved_model, stream, start_ts, Protocol::Responses, key_str, guard, encoded_tools).await
     }
@@ -1798,6 +1784,10 @@ pub async fn messages(
             &state, e, Protocol::Anthropic, &model, stream, &key_str,
             start_ts.elapsed().as_millis() as u64,
         ),
+        Ok(r) if stream && r.pool != TargetPool::Custom => dispatch_stream(
+            state_clone, StreamBody::new(body_vec, &model, anthropic_effort(&peek)),
+            r, start_ts, Protocol::Anthropic, key_str, guard,
+        ),
         Ok(r) => match r.pool {
             // buddy-ai（阶段 2）：与 Buddy 档共用执行内核，视图按池分流
             TargetPool::Buddy | TargetPool::BuddyAi => {
@@ -1806,60 +1796,25 @@ pub async fn messages(
                 let hint = effective_effort_hint(&state, r.effort_hint, explicit);
                 let body_vec = apply_effort_hint(body_vec, hint);
                 let buddy_ai = r.pool == TargetPool::BuddyAi;
-                // issue #213 S6 伪流式分流：开关开时走聚合内核合成 SSE（断流/空完成
-                // 全可无损换号重试），耗尽走跨池兜底移交
-                if stream && state.pseudo_stream_on(buddy_ai) {
-                    return wb_route::wb_pseudo_stream(state_clone, buddy_ai, body_vec, r.model, start_ts, Protocol::Anthropic, key_str, guard, std::collections::HashSet::new(), r.fallback_chain);
-                }
-                if stream {
-                    return wb_route::wb_stream_chat(state_clone, buddy_ai, body_vec, r.model, start_ts, Protocol::Anthropic, key_str, guard, std::collections::HashSet::new(), r.fallback_chain);
-                }
                 return wb_route::wb_aggregate_chat(state_clone, buddy_ai, body_vec, r.model, stream, start_ts, Protocol::Anthropic, key_str, guard, std::collections::HashSet::new()).await;
             }
             TargetPool::Qoder => {
                 // Qoder 上游（p3-3）：Anthropic 入参已在端点层投影为 OpenAI 内部格式
-                if stream {
-                    return super::qoder_route::qoder_stream_chat(state_clone, body_vec, r.model, start_ts, Protocol::Anthropic, key_str, guard, std::collections::HashSet::new(), r.fallback_chain);
-                }
                 return super::qoder_route::qoder_aggregate_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::Anthropic, key_str, guard).await;
             }
             TargetPool::CodeArts => {
-                if stream {
-                    return super::codearts_route::codearts_stream_chat(state_clone, body_vec, r.model, start_ts, Protocol::Anthropic, key_str, guard, std::collections::HashSet::new(), r.fallback_chain);
-                }
                 return super::codearts_route::codearts_aggregate_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::Anthropic, key_str, guard).await;
             }
             TargetPool::Trae => {
                 // issue #31 T3.2/T3.3：Anthropic thinking 参数视为显式请求
                 //（enabled → high 档；disabled → 空串短路默认思考与路由提示）
-                let explicit = match peek.get("thinking") {
-                    Some(t) if !t.is_null() => {
-                        match t.get("type").and_then(|v| v.as_str()) {
-                            Some("enabled") => Some("high".to_string()),
-                            // 显式关闭（type=disabled 等已知关闭形态）：空串经
-                            // trae_request_wire 短路 → 不下发
-                            Some(_) => Some(String::new()),
-                            // 缺 type（非合规形态，如仅 {"budget_tokens":N}）：对齐
-                            // Buddy 侧「thinking 存在即显式开启」语义，判为开启
-                            None => Some("high".to_string()),
-                        }
-                    }
-                    _ => None,
-                };
+                let explicit = anthropic_effort(&peek);
                 let wire = trae_effort_wire(&state, r.effort_hint, explicit, &r.model);
                 let ctx_max = super::context_window::trae_wants_max(&state.data_dir, &r.model);
                 let body_vec = inject_trae_outbound(
                     &state.data_dir, body_vec, wire, r.max_mode_hint, ctx_max, &model, &r.model,
                 );
-                // issue #241 伪流式分流（口径同 /v1/chat/completions Trae 分支）
-                if stream && state.trae_pseudo_stream.load(std::sync::atomic::Ordering::Relaxed) {
-                    return trae_pseudo_stream_chat(state_clone, body_vec, r.model, start_ts, Protocol::Anthropic, key_str, guard, r.fallback_chain);
-                }
-                if stream {
-                    stream_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::Anthropic, key_str, guard, r.fallback_chain)
-                } else {
-                    aggregate_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::Anthropic, key_str, guard).await
-                }
+                aggregate_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::Anthropic, key_str, guard).await
             }
             TargetPool::Custom => {
                 // 自定义上游组执行（P2）：同名多条 = 上游组（注释同 /v1/chat/completions 分支）
@@ -1970,6 +1925,10 @@ pub async fn completions(
             &state, e, Protocol::OpenAiText, &model, stream, &key_str,
             start_ts.elapsed().as_millis() as u64,
         ),
+        Ok(r) if stream && r.pool != TargetPool::Custom => dispatch_stream(
+            state_clone, StreamBody::new(body_vec, &model, None),
+            r, start_ts, Protocol::OpenAiText, key_str, guard,
+        ),
         Ok(r) => match r.pool {
             // buddy-ai（阶段 2）：与 Buddy 档共用执行内核，视图按池分流
             TargetPool::Buddy | TargetPool::BuddyAi => {
@@ -1977,27 +1936,13 @@ pub async fn completions(
                 let hint = effective_effort_hint(&state, r.effort_hint, false);
                 let body_vec = apply_effort_hint(body_vec, hint);
                 let buddy_ai = r.pool == TargetPool::BuddyAi;
-                // issue #213 S6 伪流式分流：开关开时走聚合内核合成 SSE（断流/空完成
-                // 全可无损换号重试），耗尽走跨池兜底移交
-                if stream && state.pseudo_stream_on(buddy_ai) {
-                    return wb_route::wb_pseudo_stream(state_clone, buddy_ai, body_vec, r.model, start_ts, Protocol::OpenAiText, key_str, guard, std::collections::HashSet::new(), r.fallback_chain);
-                }
-                if stream {
-                    return wb_route::wb_stream_chat(state_clone, buddy_ai, body_vec, r.model, start_ts, Protocol::OpenAiText, key_str, guard, std::collections::HashSet::new(), r.fallback_chain);
-                }
                 return wb_route::wb_aggregate_chat(state_clone, buddy_ai, body_vec, r.model, stream, start_ts, Protocol::OpenAiText, key_str, guard, std::collections::HashSet::new()).await;
             }
             TargetPool::Qoder => {
                 // Qoder 上游（p3-3）：text completions 入参已在端点层投影为内部格式
-                if stream {
-                    return super::qoder_route::qoder_stream_chat(state_clone, body_vec, r.model, start_ts, Protocol::OpenAiText, key_str, guard, std::collections::HashSet::new(), r.fallback_chain);
-                }
                 return super::qoder_route::qoder_aggregate_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::OpenAiText, key_str, guard).await;
             }
             TargetPool::CodeArts => {
-                if stream {
-                    return super::codearts_route::codearts_stream_chat(state_clone, body_vec, r.model, start_ts, Protocol::OpenAiText, key_str, guard, std::collections::HashSet::new(), r.fallback_chain);
-                }
                 return super::codearts_route::codearts_aggregate_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::OpenAiText, key_str, guard).await;
             }
             TargetPool::Trae => {
@@ -2007,15 +1952,7 @@ pub async fn completions(
                 let body_vec = inject_trae_outbound(
                     &state.data_dir, body_vec, wire, r.max_mode_hint, ctx_max, &model, &r.model,
                 );
-                // issue #241 伪流式分流（口径同 /v1/chat/completions Trae 分支）
-                if stream && state.trae_pseudo_stream.load(std::sync::atomic::Ordering::Relaxed) {
-                    return trae_pseudo_stream_chat(state_clone, body_vec, r.model, start_ts, Protocol::OpenAiText, key_str, guard, r.fallback_chain);
-                }
-                if stream {
-                    stream_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::OpenAiText, key_str, guard, r.fallback_chain)
-                } else {
-                    aggregate_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::OpenAiText, key_str, guard).await
-                }
+                aggregate_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::OpenAiText, key_str, guard).await
             }
             TargetPool::Custom => {
                 // 自定义上游组执行（P2）：同名多条 = 上游组（注释同 /v1/chat/completions 分支）
@@ -2186,6 +2123,77 @@ async fn images_entry(
 
 // ==================== Streaming ====================
 
+/// Anthropic 转为内部格式后不再保留 thinking。空串表示显式关闭，
+/// 同时压制路由档位和默认深度思考。缺 type 沿用显式开启语义。
+fn anthropic_effort(peek: &Value) -> Option<String> {
+    let thinking = peek.get("thinking").filter(|t| !t.is_null())?;
+    Some(match thinking.get("type").and_then(Value::as_str) {
+        Some("enabled") | None => "high".to_string(),
+        Some(_) => String::new(),
+    })
+}
+
+pub(super) fn prepare_trae_body(
+    state: &ApiSharedState,
+    original: &bytes::Bytes,
+    requested_model: &str,
+    explicit: Option<String>,
+    cand: &dispatch::PoolCandidate,
+) -> bytes::Bytes {
+    let wire = trae_effort_wire(state, cand.effort_hint.clone(), explicit, &cand.model);
+    let ctx_max = super::context_window::trae_wants_max(&state.data_dir, &cand.model);
+    inject_trae_outbound(
+        &state.data_dir, original.clone(), wire, cand.max_mode_hint, ctx_max,
+        requested_model, &cand.model,
+    )
+}
+
+/// 三个协议共用首池流式分派。首池与后续候选从同一份未注入的请求派生。
+fn dispatch_stream(
+    state: Arc<ApiSharedState>,
+    request: StreamBody,
+    route: dispatch::Resolved,
+    start_ts: std::time::Instant,
+    proto: Protocol,
+    key_id: String,
+    guard: InflightGuard,
+) -> Response {
+    let cand = dispatch::PoolCandidate {
+        pool: route.pool,
+        model: route.model,
+        effort_hint: route.effort_hint,
+        max_mode_hint: route.max_mode_hint,
+    };
+    let body = request.for_pool(&state, &cand);
+    let fallback = route.fallback_chain;
+    match cand.pool {
+        TargetPool::Buddy | TargetPool::BuddyAi => {
+            let buddy_ai = cand.pool == TargetPool::BuddyAi;
+            let run = if state.pseudo_stream_on(buddy_ai) {
+                wb_route::wb_pseudo_stream
+            } else {
+                wb_route::wb_stream_chat
+            };
+            run(state, buddy_ai, body, cand.model, start_ts, proto, key_id, guard, HashSet::new(), fallback)
+        }
+        TargetPool::Trae => {
+            let run = if state.trae_pseudo_stream.load(std::sync::atomic::Ordering::Relaxed) {
+                trae_pseudo_stream_chat
+            } else {
+                stream_chat
+            };
+            run(state, body, cand.model, start_ts, proto, key_id, guard, fallback)
+        }
+        TargetPool::Qoder => super::qoder_route::qoder_stream_chat(
+            state, body, cand.model, start_ts, proto, key_id, guard, HashSet::new(), fallback,
+        ),
+        TargetPool::CodeArts => super::codearts_route::codearts_stream_chat(
+            state, body, cand.model, start_ts, proto, key_id, guard, HashSet::new(), fallback,
+        ),
+        TargetPool::Custom => unreachable!("Custom 在协议入口按上游组分派"),
+    }
+}
+
 /// issue #25 资源池绑定：Key 绑定 trae 时 F-35 约束（白名单/专一）作用于 Trae 池；
 /// 其余情况（未绑定旧语义/绑定 buddy/匿名）返回 (None, None) = 不限制。
 /// F-35 旧语义兼容：未绑定 Key 的白名单历来只作用 WB 池，绝不能波及 Trae。
@@ -2201,7 +2209,16 @@ pub(crate) fn trae_pool_constraints(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, stream: bool, start_ts: std::time::Instant, proto: Protocol, key_id: String, guard: InflightGuard, fallback: Vec<super::dispatch::PoolCandidate>) -> Response {
+fn stream_chat(
+    state: Arc<ApiSharedState>,
+    request: StreamBody,
+    model: String,
+    start_ts: std::time::Instant,
+    proto: Protocol,
+    key_id: String,
+    guard: InflightGuard,
+    fallback: Vec<dispatch::PoolCandidate>,
+) -> Response {
     let (tx, rx) = tokio::sync::mpsc::channel(64);
 
     // SSE keep-alive 15s（T2.7/F-34 §5.5 #7）：防中间层回收长流。
@@ -2235,16 +2252,8 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
 
     // 批次 D-1 线程隔离：流任务迁入专用阻塞池，长流不再占用主 runtime 的
     // spawn_blocking 池（鉴权/短 IO 依赖它），防并发流耗尽池导致网关级联卡死。
-    // Key 绑定 trae 的约束在闭包外解析（clone 进闭包，锁外取号）
-    let (trae_allowed, trae_dedicated) = trae_pool_constraints(&state, &key_id);
     super::stream_runtime().spawn_blocking(move || {
-        // inflight guard 随后台任务存续至流结束（§4.5：客户端断连/流终止由
-        // 任务结束 Drop 兜底释放）；F-77 取号后绑定账号级计数
-        let mut guard = guard;
-        // 主任务结束（含 panic 展开）→ 通知 keep-alive ticker 退出（P1 修复3）
         let _done = DoneSignal(done_tx);
-        // 请求日志附带的 API Key 展示名（匿名/未知 → 空串，日志显示 "-"）
-        let key_name = super::api_keys::key_name_for(&state.data_dir, &key_id);
         let chat_id = match proto {
             Protocol::OpenAi => format!("chatcmpl-{}", now_ts()),
             Protocol::OpenAiText => format!("cmpl-{}", now_ts()),
@@ -2252,679 +2261,10 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
             // Responses 仅走 WB 上游；solo 管线不会收到，兜底给 resp_ id
             Protocol::Responses => format!("resp_{}", now_ts()),
         };
-        // 会话→账号粘性（per-pool 三参数批次，对齐 Buddy/Qoder）：显式
-        // conversationId / 消息指纹命中且账号健康 → 首选粘住账号（上游 KV cache
-        // 复用；busy 且有空闲候选时让位，F-77④ 同构）。子 Key 限定上游不含
-        // 粘性账号时忽略粘性
-        // issue #138 P0：sticky 键窄探测——不再整包解析 DOM，仅提取会话键所需
-        // 字段（conversation_id + 前 3 条消息），大 body 下省 3~6 倍解析放大
-        let sticky_key = SessionKey::from_slice(&body_vec);
-        // 空指纹（无 messages / 无 conversation_id）不可粘
-        let sticky_usable = !sticky_key.cache_key().ends_with(':');
-        let sticky0: Option<(String, bool)> = if sticky_usable {
-            state
-                .trae_sticky
-                .resolve(&sticky_key, now_ts() as i64)
-                .and_then(|b| {
-                    if trae_allowed.as_ref().is_some_and(|a| !a.contains(&b.uid)) {
-                        return None;
-                    }
-                    state
-                        .pool
-                        .pick_by_uid(&b.uid, false)
-                        .map(|_| (b.uid, b.explicit))
-                })
-        } else {
-            None
-        };
-        // 首选：粘性 > 调度策略；绑定回写用会话键占位 conv_id（Trae 上游无
-        // 会话 id 复用语义，仅落库留档满足非空校验）
-        let sticky_conv = sticky_key.cache_key();
-        let mut first_pick: Option<super::pool::PickedAccount> = sticky0.as_ref().and_then(|(u, explicit)| {
-            state
-                .pool
-                .pick_sticky_yield(u, trae_allowed.as_ref(), false, *explicit)
-                .map(|(p, ev)| {
-                    if let Some(ev) = ev {
-                        state.logger.log_sched_event(&ev);
-                    }
-                    p
-                })
-        });
-        let mut tried = HashSet::new();
-        // 审查修复（L1）：最近绑定账号（绑定成功才更新）——外层断连终局归因复用，
-        // 防换号重试期间断连落 "none" 致账单排查失据（对齐 wb_route）
-        let mut last_bound_uid: Option<String> = None;
-        // 401 自愈去重（issue #27 方案 B）：每账号每请求最多强制刷新一次（对齐 wb_route T2.6）
-        let mut refreshed_401 = HashSet::new();
-        // 空完成计数（issue #57 后续可观测）：轮换耗尽收尾时区分「渠道指纹拦截」与「账号池耗尽」
-        let mut empty_hits: usize = 0;
-        // 传输掐断计数：与空完成分开归因，耗尽时用于修正 "no healthy account" 文案
-        let mut cut_hits: usize = 0;
-        // 11128 诊断样本按请求去重（换号轮换重复命中不重复打样）
-        let mut last_11128_sample: Option<String> = None;
-        // 指纹清洗（issue #57）：请求级快照（对齐 wb_route）——11128 强制开启后
-        // 跨账号保持，换号不再以未清洗状态重烧一次拦截；热更新开关下请求生效
-        let mut sanitize = state.wb_sanitize.load(std::sync::atomic::Ordering::Relaxed);
-        // 11128 显式指纹确认置位（issue #122 缺口3 审查补口）：强制清洗 rebuild 后
-        // 同号重试直接消费 rebuild 结果（内层循环不重算 converted），但换号到下一
-        // 账号 / 触发对冲竞速时循环顶会以 empty_hits>0 || fp_block_recent 重算激进
-        // 位——纯 11128 首拦两条件均假，激进意图被丢弃且主/对冲清洗强度不一致。
-        // 此处置位后循环顶与对冲重建统一沿用全力清洗
-        let mut force_aggressive = false;
-        let templates = super::wb_route::load_templates(&super::wb_route::WbView::wb(state.clone()));
-        // 工具别名表（issue #150）：sanitize 门控下请求侧正向改写 + 响应侧逆映射
-        // 回改（客户端按名匹配 tool_calls，单向改名即废）；表热更新、保存即生效
-        let tool_alias_rules =
-            super::wb_route::load_tool_alias_rules(&super::wb_route::WbView::wb(state.clone()));
-        let mut last_residual_note: Option<String> = None; // 残指纹自检按请求去重（issue #122 C3）
-        // 多候选改写种子基底（issue #122 方案 C1）：会话键 + 请求时间戳绑定请求，
-        // tried.len() 随换号轮换递增——跨重试候选必变
-        let seed_base = format!("{}#{}", sticky_conv, now_ts());
-
-        for _ in 0..MAX_ROTATE {
-            // 客户端断连检测：通道关闭即终止轮换/重试，不再占用账号并发槽。
-            // 审查 M5：断连也是请求终局，补记一行失败用量（未取号 → "none"，
-            // 与下方轮换耗尽收尾同口径），防用量页 requests 缺口
-            if tx.is_closed() {
-                // 审查修复（L1）：归因复用最近绑定账号（从未绑定才落 "none"）
-                let uid = last_bound_uid.as_deref().unwrap_or("none");
-                state.record_usage(
-                    false, &model, uid, &key_id, false, true,
-                    start_ts.elapsed().as_millis() as u64, 0, 0,
-                );
-                return;
-            }
-            // 取号：粘性命中优先（每请求仅首轮），否则按 Key 约束 + 调度策略；
-            // 换号重试后仅走策略
-            let mut picked = match first_pick.take() {
-                Some(p) => p,
-                None => match state
-                    .pool
-                    .pick_excluding_constrained(&tried, trae_allowed.as_ref(), trae_dedicated.as_deref())
-                {
-                    Some(p) => p,
-                    None => break,
-                },
-            };
-            tried.insert(picked.uid.clone());
-            // F-77 账号级在途计数：取号即绑定（换号时 bind_account 自动解绑旧账号）。
-            // 审查 P1-4 TOCTOU 收紧：普通候选 CAS 复核「在途 < 并发上限」，已满则
-            // 不发起请求换下一候选（不计错误不冷却）；over_limit 候选（专一/粘性
-            // 锁定、busy_fallback 降级）保留原无条件绑定语义
-            let bound = if picked.over_limit {
-                guard = guard.bind_account(state.pool.inflight_handle(&picked.uid));
-                true
-            } else {
-                guard.bind_account_cas(
-                    state.pool.inflight_handle(&picked.uid),
-                    state.pool.concurrency_limit(),
-                )
-            };
-            if !bound {
-                continue;
-            }
-            // 审查修复（L1）：绑定成功才更新「最近绑定账号」（CAS 拒绝的候选不算）
-            last_bound_uid = Some(picked.uid.clone());
-            *safe_lock(&state.active_uid) = Some(picked.uid.clone());
-
-            // 多候选改写种子（issue #122 方案 C1）：tried.len() 随换号轮换递增；
-            // 空完成后（empty_hits>0）、池级指纹拦截 TTL 内（issue #122 缺口2）
-            // 或 11128 强制清洗置位（force_aggressive）时追加激进清洗（方案 C2）
-            let seed = super::wb_payload::variant_seed(&seed_base, tried.len() as u64);
-            let mut converted = super::payload::prepare_llm_chat_body(
-                &body_vec, &state.default_model, &picked.uid, &picked.device_id, &picked.machine_id,
-                // 模型目录（config_cache 缓存，热路径）：function 查表优先
-                &super::models_sync::load_models(&state.data_dir),
-                sanitize, &templates,
-                seed, empty_hits > 0 || super::wb_payload::fp_block_recent("trae") || force_aggressive,
-            );
-            // 工具别名正向改写（issue #150）：sanitize 门控；逆映射供响应侧回改
-            //（覆盖 tools/tool_choice/历史 tool_calls 三个透传点，零命中 None 直通）
-            let mut tool_alias: Option<std::collections::HashMap<String, String>> = None;
-            if sanitize {
-                tool_alias =
-                    super::wb_payload::apply_tool_alias_forward(&mut converted, &tool_alias_rules);
-            }
-            // 残指纹自检（issue #122 方案 C3）：改写后首条 system 仍命中已知特征词
-            // → debug 日志（按请求去重），提示模板表需经 UI「指纹清洗」tab 热更新
-            if sanitize {
-                if let Some(note) = super::wb_payload::residual_fingerprint_note(&converted) {
-                    if last_residual_note.as_deref() != Some(note.as_str()) {
-                        last_residual_note = Some(note.clone());
-                        state.logger.log_debug_line(format!(
-                            "[DEBUG] 残指纹自检命中: {note} pool=trae uid={}",
-                            picked.uid
-                        ));
-                    }
-                }
-            }
-
-            // 分级重试（T2.2/F-33，与 wb_route 同一张表）：same_attempt 为同账号
-            // 重试计数，换号后随新账号归零；总轮换上限仍受 MAX_ROTATE 约束
-            let mut same_attempt: u32 = 0;
-            loop {
-                // TTFB 计时（请求发起 → 上游首行到达，与 wb_route 同语义）：
-                // AtomicU64 0 哨兵 = 尚未读到首行（首字超时等失败路径不产出 ttfb）
-                let ttfb_start = std::time::Instant::now();
-                let ttfb_us = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-                match make_upstream_request(&picked.jwt, &picked.uid, &picked.device_id, &picked.machine_id, &converted) {
-                    Ok((reader, primary_hdr)) => {
-                        // 首字超时 10s（T2.7/F-34）+ F-76③ 慢请求竞速对冲（Trae 池，
-                        // wb_route/qoder_route 同构）：首字节超阈值且有其他健康账号时
-                        // 向第二账号发对冲请求，先出首字者胜；阈值 0 = 纯首字超时（原语义）。
-                        // 双败/首字超时 → 冷却换号；首字节到达后正常流速不受限
-                        let mut win = match race_trae_first_byte(
-                            &state, &picked.uid, reader, primary_hdr, &tried, trae_allowed.as_ref(),
-                            trae_dedicated.as_deref(), &body_vec, sanitize, &templates,
-                            &tool_alias_rules,
-                            // 对冲重建沿用主请求的激进口径与种子（issue #122 C1/C2；
-                            // 11128 强制清洗后 force_aggressive 贯穿，主/对冲同强度）
-                            seed, empty_hits > 0 || super::wb_payload::fp_block_recent("trae") || force_aggressive,
-                        ) {
-                            Ok(w) => w,
-                            Err(()) => {
-                                state.pool.note_error(&picked.uid, ErrKind::Server);
-                                *safe_lock(&state.last_error) =
-                                    Some(format!("uid={} first-byte timeout(10s)", picked.uid));
-                                // 每请求终态单行（审查问题6）：首字超时 → 换号是中间态，
-                                // 不落账（对齐 wb 流式路径），由终局分支统一落行
-                                state.logger.log_request(
-                                    "trae", "POST", proto.log_path(), &model, stream,
-                                    504, &picked.uid, start_ts.elapsed().as_millis() as u64,
-                                    &key_name, &state.pool.name_of(&picked.uid),
-                                    Some("first byte timeout"),
-                                );
-                                if state.debug_enabled.load(std::sync::atomic::Ordering::Relaxed) {
-                                    state.logger.log_debug(&picked.uid, &converted, None, 504, Some("first byte timeout"));
-                                }
-                                break; // 换号
-                            }
-                        };
-                        // 对冲计数落定 + guard 重绑（接管时生效账号 = 对冲账号）；
-                        // 后续记账/日志/粘性绑定均以生效账号 win_uid 为准
-                        guard = settle_trae_hedge(&state, &mut win, guard, &picked.uid);
-                        let TraeRaceWin { lines: win_lines, uid: win_uid, upstream_hdr, .. } = win;
-                        // issue #251：metadata session_id 行级嗅探旁路——不改 sse
-                        // 解析管线，共享句柄在转换完成后取值供回查触发判据使用
-                        let (sniffed_lines, session_sniff) =
-                            super::trae_reconcile::SniffingLines::new(win_lines);
-                        // 首行打点包装：首次成功读到上游行即记录 ttfb（0 哨兵防重复
-                        // 覆盖；叠加首字超时包装，语义为「请求发起 → 首行到达」）
-                        let lines = {
-                            let ttfb_flag = ttfb_us.clone();
-                            sniffed_lines.map(move |l| {
-                                let _ = ttfb_flag.compare_exchange(
-                                    0,
-                                    ttfb_start.elapsed().as_micros() as u64,
-                                    std::sync::atomic::Ordering::Relaxed,
-                                    std::sync::atomic::Ordering::Relaxed,
-                                );
-                                l
-                            })
-                        };
-                        // ttfb 包装产物为普通迭代器 → 桥接回可中断行源
-                        // （转发线程复用；转换循环的停滞期断连轮询语义不变）
-                        let lines = super::wb_upstream::InterruptibleLines::from_iterator(
-                            Box::new(lines) as Box<dyn Iterator<Item = String> + Send>,
-                        );
-                        // 连接成功 → 开始流式转换，mid-stream error 只冷却不轮换
-                        let (error_info, sent_any, up_usage) = match proto {
-                            Protocol::OpenAi => {
-                                let (e, s, u) =
-                                    sse::stream_convert_lines(lines, tx.clone(), &chat_id, tool_alias.as_ref());
-                                (e, s, u)
-                            }
-                            Protocol::OpenAiText => {
-                                let (e, s, u) =
-                                    sse::stream_convert_text_lines(lines, tx.clone(), &chat_id, &model);
-                                (e, s, u)
-                            }
-                            Protocol::Anthropic => {
-                                let (e, s, u) = sse::stream_convert_anthropic_lines(
-                                    lines, tx.clone(), &chat_id, &model, tool_alias.as_ref(),
-                                );
-                                (e, s, u)
-                            }
-                            // Responses 仅走 WB 上游；solo 管线兜底按 OpenAI 透传
-                            Protocol::Responses => {
-                                let (e, s, u) =
-                                    sse::stream_convert_lines(lines, tx.clone(), &chat_id, tool_alias.as_ref());
-                                (e, s, u)
-                            }
-                        };
-                        let duration_ms = start_ts.elapsed().as_millis() as u64;
-                        // TTFB：首行到达耗时（未读到首行 → None，不输出该字段）
-                        let ttfb_ms = {
-                            let us = ttfb_us.load(std::sync::atomic::Ordering::Relaxed);
-                            if us == 0 { None } else { Some(us / 1000) }
-                        };
-                        // 用量记账（流式结束即落盘；F-76① TTFT 入账；对冲接管记生效账号）。
-                        // 每请求终态单行（审查问题6）：换号重试为中间态不落账，避免
-                        // requests 虚高——判定与下方换号分支同口径（空完成未流出 /
-                        // 账号级错误未流出）；终态（成功 / 就地收尾 / 错误透传）恰落一行
-                        let rotating = match &error_info {
-                            None => false,
-                            Some((code, msg)) => {
-                                (super::is_empty_completion(*code, msg) && !sent_any)
-                                    || (!sent_any
-                                        && classify_solo_error(*code, msg) != ErrKind::None)
-                            }
-                        };
-                        if !rotating {
-                            let (pt, ct) = up_usage.as_ref().map(extract_tokens).unwrap_or((0, 0));
-                            // M4 审查修复：缓存读 tokens 旁路入账（宽口径别名提取；
-                            // 上游未下发得 0 不入账，与 credits「不得伪造」口径一致）
-                            let sse_cached =
-                                up_usage.as_ref().map(super::wb_sse::cached_tokens_of).unwrap_or(0);
-                            state.record_usage_cached(
-                                super::usage::UsageBucket::Trae,
-                                sse_cached,
-                            );
-                            // issue #251 请求级缓存回查（判据 1 三条同判：本轮成功 +
-                            // prompt_tokens > 0 + SSE 未给出非零命中 + 有 session_id）：
-                            // 异步旁路调 get_session_usage 按 session 差值对账，
-                            // 结果入 reconciled_cached_tokens 独立维度（不阻塞主链路）
-                            if error_info.is_none() && pt > 0 && sse_cached == 0 {
-                                if let Some(sid) =
-                                    super::trae_reconcile::take_session_id(&session_sniff)
-                                {
-                                    super::trae_reconcile::spawn_reconcile(
-                                        state.clone(),
-                                        win_uid.clone(),
-                                        sid,
-                                        pt,
-                                    );
-                                }
-                            }
-                            state.record_usage_ttfb(
-                                false, &model, &win_uid, &key_id, error_info.is_none(), true,
-                                duration_ms, pt, ct, ttfb_ms,
-                            );
-                        }
-                        if let Some((code, msg)) = error_info {
-                            if super::is_empty_completion(code, &msg) {
-                                // sent_any 护栏（对齐 qoder_route）：内容已流出时换号重发
-                                // 会向同一 SSE 流拼接第二份完整响应 → 就地收尾不再重试
-                                if sent_any {
-                                    state.logger.log_request_ttfb(
-                                        "trae", "POST", proto.log_path(), &model, stream,
-                                        200, &win_uid, duration_ms, ttfb_ms, &key_name,
-                                        &state.pool.name_of(&win_uid),
-                                        Some(&format!(
-                                            "空完成（内容已流出）→ 就地收尾 [upstream: {}]",
-                                            upstream_hdr
-                                        )),
-                                    );
-                                    return;
-                                }
-                                // 空完成（影子风控/上游异常，issue #57）：不冷却、不透传，
-                                // 换号重试（收尾帧未发，重试流可在同一连接续传）
-                                empty_hits += 1;
-                                state.logger.log_request_ttfb(
-                                    "trae", "POST", proto.log_path(), &model, stream,
-                                    200, &win_uid, duration_ms, ttfb_ms, &key_name,
-                                    &state.pool.name_of(&win_uid),
-                                    Some(&format!(
-                                        "空完成 → 换号重试{} [upstream: {}]",
-                                        super::wb_payload::template_hit_note(),
-                                        upstream_hdr
-                                    )),
-                                );
-                                break; // 退出重试循环 → 换号
-                            }
-                            // 传输层掐断哨兵（issue #158 报错A，P2-1）：上游 h2
-                            // RST_STREAM/连接重置掐断长流——与账号质量无关：不冷却、
-                            // 不解绑粘性、不计空完成指纹。须在 classify_solo_error
-                            // 之前预检（哨兵码经分类器会落 Server 误冷却）。按
-                            // sent_any 分流：
-                            // - 有内容被掐：sse 层已补收尾帧，客户端正常收完——
-                            //   就地收尾落账（success=false，诚实记账），结构化
-                            //   日志让「~5min 长流被掐」从不可见变可见
-                            // - 零内容被掐：错误帧未下发，换号重试（不落账，
-                            //   中间态与空完成换号同口径）
-                            if super::is_transport_cut(code, &msg) {
-                                cut_hits += 1;
-                                if sent_any {
-                                    state.logger.log_request_ttfb(
-                                        "trae", "POST", proto.log_path(), &model, stream,
-                                        200, &win_uid, duration_ms, ttfb_ms, &key_name,
-                                        &state.pool.name_of(&win_uid),
-                                        Some(&format!(
-                                            "长流被上游掐断（{}）→ 就地收尾 [upstream: {}]",
-                                            safe_slice(&msg, 160),
-                                            upstream_hdr
-                                        )),
-                                    );
-                                    if state.debug_enabled.load(std::sync::atomic::Ordering::Relaxed) {
-                                        state.logger.log_debug(&win_uid, &converted, None, 200, Some(&msg));
-                                    }
-                                    return;
-                                }
-                                state.logger.log_request_ttfb(
-                                    "trae", "POST", proto.log_path(), &model, stream,
-                                    200, &win_uid, duration_ms, ttfb_ms, &key_name,
-                                    &state.pool.name_of(&win_uid),
-                                    Some(&format!(
-                                        "传输层掐断（未流出）→ 换号重试 [upstream: {}]",
-                                        upstream_hdr
-                                    )),
-                                );
-                                break; // 退出重试循环 → 换号
-                            }
-                            let kind = classify_solo_error(code, &msg);
-                            if kind != ErrKind::None {
-                                state.pool.note_error(&win_uid, kind);
-                                *safe_lock(&state.last_error) =
-                                    Some(format!("uid={} code={} msg={}", win_uid, code, msg));
-                                // issue #67：硬冷却/禁用类错误解绑该账号粘性
-                                if kind.unbinds_sticky() {
-                                    state.trae_sticky.unbind_uid(&win_uid);
-                                }
-                            }
-                            // issue #67：流未开始（零内容流出）的账号级错误 → 换号重试
-                            // （对齐空完成分支：错误帧未下发，重试流可在同一连接续传；
-                            // ErrKind::None 属请求级错误，换号无意义，照旧延迟透传）
-                            if !sent_any && kind != ErrKind::None {
-                                state.logger.log_request_ttfb(
-                                    "trae", "POST", proto.log_path(), &model, stream,
-                                    200, &win_uid, duration_ms, ttfb_ms, &key_name,
-                                    &state.pool.name_of(&win_uid),
-                                    Some(&format!("{} → 换号重试", msg)),
-                                );
-                                if state.debug_enabled.load(std::sync::atomic::Ordering::Relaxed) {
-                                    state.logger.log_debug(&win_uid, &converted, None, 200, Some(&msg));
-                                }
-                                break; // 退出重试循环 → 换号
-                            }
-                            if !sent_any {
-                                // 流未开始：错误延迟下发（sse 层未透传，由这里统一发）
-                                send_stream_error(&tx, proto, code, &msg);
-                            }
-                            state.logger.log_request_ttfb(
-                                "trae", "POST", proto.log_path(), &model, stream,
-                                200, &win_uid, duration_ms, ttfb_ms, &key_name,
-                                &state.pool.name_of(&win_uid), Some(&msg),
-                            );
-                            if state.debug_enabled.load(std::sync::atomic::Ordering::Relaxed) {
-                                state.logger.log_debug(&win_uid, &converted, None, 200, Some(&msg));
-                            }
-                        } else {
-                            state.pool.note_success(&win_uid);
-                            // 绑定会话→账号粘性（仅 clean success；save 1s 节流；
-                            // 对冲接管时绑定生效账号，会话后续粘住实际服务者）
-                            if sticky_usable {
-                                state.trae_sticky.bind(&sticky_key, &win_uid, &sticky_conv, now_ts() as i64);
-                                state.trae_sticky.save(&state.data_dir);
-                            }
-                            state.logger.log_request_ttfb(
-                                "trae", "POST", proto.log_path(), &model, stream,
-                                200, &win_uid, duration_ms, ttfb_ms, &key_name,
-                                &state.pool.name_of(&win_uid), None,
-                            );
-                            if state.debug_enabled.load(std::sync::atomic::Ordering::Relaxed) {
-                                state.logger.log_debug(&win_uid, &converted, None, 200, None);
-                            }
-                        }
-                        return; // 流式结束后直接返回
-                    }
-                    Err((status, resp_body, retry_after)) => {
-                        // 11128 渠道风控（issue #57）：按请求指纹拦截、与账号/模型无关，
-                        // 换号无意义。清洗未启用时强制清洗后同号重试一次；已清洗仍命中
-                        // → 走下方 retry_plan 原样 Fatal（需更新 wb_template_map.json）
-                        if status == 400 && super::retry::is_illegal_channel_error(&resp_body) {
-                            if !sanitize {
-                                sanitize = true;
-                                // 激进口径贯穿（issue #122 缺口3）：置位后换号/对冲重建
-                                // 仍全力清洗，不被循环顶重算丢弃
-                                force_aggressive = true;
-                                state.logger.log_sched_event(&format!(
-                                    "11128 强制清洗重试{}", super::wb_payload::template_hit_note()
-                                ));
-                                // aggressive=true（issue #122 缺口3）：11128 是显式
-                                // 指纹确认，强制清洗即全力清洗（激进规则一并生效）
-                                converted = super::payload::prepare_llm_chat_body(
-                                    &body_vec, &state.default_model, &picked.uid, &picked.device_id, &picked.machine_id,
-                                    &super::models_sync::load_models(&state.data_dir),
-                                    true, &templates,
-                                    seed, true,
-                                );
-                                // 11128 强制清洗后别名改写同步重放（issue #150）：
-                                // rebuild 以原始 body_vec 为基，逆映射按新表重算
-                                tool_alias =
-                                    super::wb_payload::apply_tool_alias_forward(&mut converted, &tool_alias_rules);
-                                std::thread::sleep(std::time::Duration::from_millis(200));
-                                // 断连检测：重试等待期间客户端离开则终止（审查 M5：补记失败终态用量）
-                                if tx.is_closed() {
-                                    state.record_usage(
-                                        false, &model, &picked.uid, &key_id, false, stream,
-                                        start_ts.elapsed().as_millis() as u64, 0, 0,
-                                    );
-                                    return;
-                                }
-                                continue;
-                            }
-                            // 清洗已启用仍命中（issue #99 诊断闭环）：落原始指纹样本
-                            // + 按请求去重（换号轮换重复命中样本恒定）；Fatal 透传前
-                            // 附排查指引（仅日志，客户端响应体不变）
-                            let sample = super::wb_payload::fingerprint_sample(&body_vec);
-                            if last_11128_sample.as_deref() != Some(sample.as_str()) {
-                                last_11128_sample = Some(sample.clone());
-                                let note = super::wb_payload::template_hit_note();
-                                state.logger.log_sched_event(&format!(
-                                    "11128 指纹样本: {}{}",
-                                    sample, note
-                                ));
-                                // issue #125 增强：同步入内存样本环形缓冲（UI「指纹清洗」tab 一键生成规则）
-                                super::wb_payload::record_fingerprint_sample(
-                                    "11128",
-                                    "trae",
-                                    &sample,
-                                    &note,
-                                );
-                                state.logger.log_sched_event(
-                                    "11128 清洗已启用仍被拦截：模板需更新（UI「指纹清洗」tab 热更新 wb_template_map.json），指纹样本见上方日志",
-                                );
-                            }
-                        }
-                        // 分级重试策略表（T2.2/F-33 v1.2，与 wb_route 保持一致）
-                        match retry_plan(status, &resp_body, same_attempt, retry_after) {
-                            RetryAction::RetrySame { delay_ms } => {
-                                // 同账号重试：不 note_error 不冷却
-                                same_attempt += 1;
-                                std::thread::sleep(std::time::Duration::from_millis(delay_ms.min(60_000)));
-                                // 断连检测：重试等待期间客户端离开则终止（审查 M5：补记失败终态用量）
-                                if tx.is_closed() {
-                                    state.record_usage(
-                                        false, &model, &picked.uid, &key_id, false, stream,
-                                        start_ts.elapsed().as_millis() as u64, 0, 0,
-                                    );
-                                    return;
-                                }
-                                continue;
-                            }
-                            RetryAction::SwitchKey => {
-                                // Trae 401 自愈（issue #27 方案 B，对齐 wb_route T2.6）：
-                                // 强制刷新一次凭证后同号重试（每请求每账号一次）；成功则
-                                // 不冷却不换号。失败/无回调维持原「note_error + 换号」语义。
-                                if status == 401
-                                    && !refreshed_401.contains(&picked.uid)
-                                    && state.trae_jwt_refresh.is_some()
-                                {
-                                    refreshed_401.insert(picked.uid.clone());
-                                    let refresh = state.trae_jwt_refresh.as_ref().unwrap();
-                                    match refresh(&picked.uid) {
-                                        Ok(new_jwt) => {
-                                            let clean = new_jwt
-                                                .strip_prefix("Cloud-IDE-JWT ")
-                                                .unwrap_or(&new_jwt)
-                                                .trim()
-                                                .to_string();
-                                            state.pool.update_jwt(&picked.uid, &clean);
-                                            picked.jwt = clean;
-                                            same_attempt += 1;
-                                            continue; // 同号重试（新 JWT）
-                                        }
-                                        Err(e) => {
-                                            state.logger.log_request(
-                                                "trae", "POST", proto.log_path(), &model, stream,
-                                                status, &picked.uid, start_ts.elapsed().as_millis() as u64,
-                                                &key_name, &state.pool.name_of(&picked.uid),
-                                                Some(&format!("401 自愈刷新失败: {}", e)),
-                                            );
-                                        }
-                                    }
-                                }
-                                let kind = classify_error(status, &resp_body);
-                                // issue #178：429 带上游 Retry-After（秒）时以其为账号解冻时刻；
-                                // ErrKind::None 属请求级错误，不落池（对齐 solo 路径守卫）
-                                if kind != ErrKind::None {
-                                    state.pool.note_error_retry_after(&picked.uid, kind, retry_after);
-                                }
-                                // issue #67：硬冷却/禁用类错误解绑该账号粘性
-                                if kind.unbinds_sticky() {
-                                    state.trae_sticky.unbind_uid(&picked.uid);
-                                }
-                                let preview = safe_slice(&resp_body, 200);
-                                *safe_lock(&state.last_error) =
-                                    Some(format!("uid={} status={} body={}", picked.uid, status, preview));
-                                // 每请求终态单行（审查问题6）：SwitchKey → 换号是中间态，
-                                // 不落账（对齐 wb 流式路径），由终局分支统一落行
-                                state.logger.log_request(
-                                    "trae", "POST", proto.log_path(), &model, stream,
-                                    status, &picked.uid, start_ts.elapsed().as_millis() as u64,
-                                    &key_name, &state.pool.name_of(&picked.uid),
-                                    Some(&format!("upstream status={}", status)),
-                                );
-                                if state.debug_enabled.load(std::sync::atomic::Ordering::Relaxed) {
-                                    state.logger.log_debug(&picked.uid, &converted, Some(resp_body.as_bytes()), status, Some(&preview));
-                                }
-                                break; // 换号（same_attempt 随新账号归零）
-                            }
-                            RetryAction::Fatal => {
-                                // 不冷却：请求本身问题（换号无意义），终止并透传上游错误体
-                                let msg = format!("upstream {} error: {}", status, safe_slice(&resp_body, 300));
-                                // 终态记账补齐（审查问题6，对齐 wb_route Fatal F3 口径）：
-                                // Fatal 是请求终局，此前仅 log_request 导致用量统计页缺口
-                                state.record_usage(
-                                    false, &model, &picked.uid, &key_id, false, stream,
-                                    start_ts.elapsed().as_millis() as u64, 0, 0,
-                                );
-                                state.logger.log_request(
-                                    "trae", "POST", proto.log_path(), &model, stream,
-                                    status, &picked.uid, start_ts.elapsed().as_millis() as u64,
-                                    &key_name, &state.pool.name_of(&picked.uid),
-                                    Some(&msg),
-                                );
-                                if state.debug_enabled.load(std::sync::atomic::Ordering::Relaxed) {
-                                    state.logger.log_debug(&picked.uid, &converted, Some(resp_body.as_bytes()), status, Some(&msg));
-                                }
-                                send_stream_error(&tx, proto, status as i64, &msg);
-                                return;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // 所有账号不可用（空完成/传输掐断主导 → 明示对应归因，否则维持原文案）
-        let duration_ms = start_ts.elapsed().as_millis() as u64;
-        let (healthy_total, _) = state.pool.selectable_stats_in(None, false);
-        let (hard_credit_cnt, _) = state.pool.hard_credit_stats();
-        let (exhaust_msg, exhaust_tag) =
-            exhaust_message_with_transport_cut(
-                empty_hits, tried.len(), healthy_total, hard_credit_cnt, cut_hits, "trae",
-            );
-        // 池级指纹拦截短记忆（issue #122 缺口2）：空完成主导（指纹拦截）才标记，
-        // TTL 内同池新请求直接激进起步，不再从零试探烧账号
-        super::wb_payload::mark_channel_fp_block("trae", exhaust_tag == "CHANNEL_FINGERPRINT_BLOCK");
-        // 503 请求行前移到移交块之前（M-2 口径与 wb/qoder 三池同构：移交成功同样
-        // 留行 = 本池尝试记录）
-        state.logger.log_request(
-            "trae", "POST", proto.log_path(), &model, stream,
-            503, "none", duration_ms, &key_name, "",
-            Some(&exhaust_msg),
+        run_trae_stream(
+            &state, &request, &model, proto, &key_id, &chat_id, &tx, start_ts, guard,
+            &HashSet::new(), &fallback,
         );
-        // F-81 跨池移交（Trae 目标第一期不支持，见 cross_pool 注释）。
-        // 审查 A-1：usage 行后置到移交失败之后——移交成功由接收池落终态用量
-        //（含真实账号），本池不再补 "none" 行，避免同一请求两条用量行（双记账）
-        if !fallback.is_empty() && !tx.is_closed() {
-            let ok = super::cross_pool::continue_stream_on_next_pool(&state, "trae", &fallback, &body_vec, proto, &key_id, &chat_id, &tx, guard, &std::collections::HashSet::new(), start_ts);
-            if ok { return; }
-        }
-        state.record_usage(false, &model, "none", &key_id, false, true, duration_ms, 0, 0);
-        let diag = state.pool.diagnose();
-        let diag_summary: Vec<String> = diag
-            .iter()
-            .map(|d| {
-                let credits_str = d.credits.map(|c| format!("{:.0}", c)).unwrap_or_else(|| "N/A".to_string());
-                let cd_str = if d.until > 0 { format!(",cd={}s", d.until.saturating_sub(now_ts() as i64)) } else { String::new() };
-                let exp_str = d.credits_expire_at.filter(|&e| e > 0).map(|e| format!(",exp={}", e)).unwrap_or_default();
-                let dis_str = if d.disabled { ",DIS" } else { "" };
-                format!("{}({}:{},cr={}{}{}{})", d.name, d.uid.get(..8).unwrap_or(&d.uid), d.reason, credits_str, cd_str, exp_str, dis_str)
-            })
-            .collect();
-        // 写入 app.log 供排查
-        {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            let local_ts = now + 8 * 3600;
-            let h = (local_ts % 86400) / 3600;
-            let m = (local_ts % 3600) / 60;
-            let s = local_ts % 60;
-            // issue #99 ① + #125 增强：影子风控收尾采样入内存环形缓冲（kind=empty），
-            // 并返回日志注记供反查漏网触发句
-            let sample_note = super::wb_payload::empty_sample_note(&exhaust_tag, "trae", &body_vec);
-            let diag_line = format!(
-                "{exhaust_tag} [{:02}:{:02}:{:02}] tried={} empty_hits={} cut_hits={} pool=trae reasons=[{}]{}",
-                h, m, s, tried.len(), empty_hits, cut_hits, diag_summary.join(", "), sample_note,
-            );
-            state.logger.log_debug_line(format!("[DEBUG] {diag_line}"));
-        }
-        match proto {
-            Protocol::OpenAi | Protocol::OpenAiText => {
-                let err_body = json!({
-                    "error": {"message": exhaust_msg, "type": "api_error", "code": "no_healthy_account"}
-                });
-                let _ = tx.blocking_send(Ok(bytes::Bytes::from(format!(
-                    "data: {}\n\n",
-                    err_body
-                ))));
-                let _ = tx.blocking_send(Ok(bytes::Bytes::from("data: [DONE]\n\n")));
-            }
-            Protocol::Anthropic => {
-                let err = json!({
-                    "type": "error",
-                    "error": {
-                        "type": "api_error",
-                        "message": exhaust_msg,
-                    },
-                });
-                let _ = tx.blocking_send(Ok(bytes::Bytes::from(format!(
-                    "event: error\ndata: {}\n\n",
-                    err
-                ))));
-            }
-            Protocol::Responses => {
-                let body = json!({
-                    "type": "response.failed",
-                    "response": {
-                        "id": format!("resp_{}", now_ts()),
-                        "object": "response",
-                        "status": "failed",
-                        "output": [],
-                        "error": {"code": "no_healthy_account", "message": exhaust_msg},
-                    },
-                });
-                let _ = tx.blocking_send(Ok(bytes::Bytes::from(format!(
-                    "event: response.failed\ndata: {}\n\n",
-                    body
-                ))));
-            }
-        }
     });
 
     let stream = ReceiverStream::new(rx);
@@ -2941,12 +2281,703 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
         })
 }
 
+/// 换号是中间态。记账和重试必须共用判定，已发业务帧后任何错误均就地收尾。
+fn trae_stream_rotates(sent_any: bool, error: Option<&(i64, String)>) -> bool {
+    !sent_any && error.is_some_and(|(code, msg)| {
+        super::is_transport_cut(*code, msg)
+            || super::is_empty_completion(*code, msg)
+            || classify_solo_error(*code, msg) != ErrKind::None
+    })
+}
+
+/// 直受理和跨池移交共用同一条流、同一个 guard 和首次请求的计时起点。
+/// 调用方持有 keep-alive，执行核心不创建新通道、不重新调度。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_trae_stream(
+    state: &Arc<ApiSharedState>,
+    request: &StreamBody,
+    model: &str,
+    proto: Protocol,
+    key_id: &str,
+    chat_id: &str,
+    tx: &tokio::sync::mpsc::Sender<Result<bytes::Bytes, std::io::Error>>,
+    start_ts: std::time::Instant,
+    mut guard: InflightGuard,
+    encoded: &HashSet<String>,
+    fallback: &[dispatch::PoolCandidate],
+) {
+    // Responses 在入口和候选过滤处均限定为 WB，核心也在取号前拒绝误调用。
+    if proto == Protocol::Responses {
+        state.record_usage(false, model, "none", key_id, false, true,
+            start_ts.elapsed().as_millis() as u64, 0, 0);
+        send_stream_error(tx, proto, 400, "Responses requires a WB upstream");
+        return;
+    }
+    let stream = true;
+    let body_vec = request.current.as_ref();
+    let (trae_allowed, trae_dedicated) = trae_pool_constraints(state, key_id);
+    let key_name = super::api_keys::key_name_for(&state.data_dir, key_id);
+    // 会话→账号粘性（per-pool 三参数批次，对齐 Buddy/Qoder）：显式
+    // conversationId / 消息指纹命中且账号健康 → 首选粘住账号（上游 KV cache
+    // 复用；busy 且有空闲候选时让位，F-77④ 同构）。子 Key 限定上游不含
+    // 粘性账号时忽略粘性
+    // issue #138 P0：sticky 键窄探测——不再整包解析 DOM，仅提取会话键所需
+    // 字段（conversation_id + 前 3 条消息），大 body 下省 3~6 倍解析放大
+    let sticky_key = SessionKey::from_slice(body_vec);
+    // 空指纹（无 messages / 无 conversation_id）不可粘
+    let sticky_usable = !sticky_key.cache_key().ends_with(':');
+    let sticky0: Option<(String, bool)> = if sticky_usable {
+        state
+            .trae_sticky
+            .resolve(&sticky_key, now_ts() as i64)
+            .and_then(|b| {
+                if trae_allowed.as_ref().is_some_and(|a| !a.contains(&b.uid)) {
+                    return None;
+                }
+                state
+                    .pool
+                    .pick_by_uid(&b.uid, false)
+                    .map(|_| (b.uid, b.explicit))
+            })
+    } else {
+        None
+    };
+    // 首选：粘性 > 调度策略；绑定回写用会话键占位 conv_id（Trae 上游无
+    // 会话 id 复用语义，仅落库留档满足非空校验）
+    let sticky_conv = sticky_key.cache_key();
+    let mut first_pick: Option<super::pool::PickedAccount> = sticky0.as_ref().and_then(|(u, explicit)| {
+        state
+            .pool
+            .pick_sticky_yield(u, trae_allowed.as_ref(), false, *explicit)
+            .map(|(p, ev)| {
+                if let Some(ev) = ev {
+                    state.logger.log_sched_event(&ev);
+                }
+                p
+            })
+    });
+    let mut tried = HashSet::new();
+    // 审查修复（L1）：最近绑定账号（绑定成功才更新）——外层断连终局归因复用，
+    // 防换号重试期间断连落 "none" 致账单排查失据（对齐 wb_route）
+    let mut last_bound_uid: Option<String> = None;
+    // 401 自愈去重（issue #27 方案 B）：每账号每请求最多强制刷新一次（对齐 wb_route T2.6）
+    let mut refreshed_401 = HashSet::new();
+    // 空完成计数（issue #57 后续可观测）：轮换耗尽收尾时区分「渠道指纹拦截」与「账号池耗尽」
+    let mut empty_hits: usize = 0;
+    // 传输掐断计数：与空完成分开归因，耗尽时用于修正 "no healthy account" 文案
+    let mut cut_hits: usize = 0;
+    // 11128 诊断样本按请求去重（换号轮换重复命中不重复打样）
+    let mut last_11128_sample: Option<String> = None;
+    // 指纹清洗（issue #57）：请求级快照（对齐 wb_route）——11128 强制开启后
+    // 跨账号保持，换号不再以未清洗状态重烧一次拦截；热更新开关下请求生效
+    let mut sanitize = state.wb_sanitize.load(std::sync::atomic::Ordering::Relaxed);
+    // 11128 显式指纹确认置位（issue #122 缺口3 审查补口）：强制清洗 rebuild 后
+    // 同号重试直接消费 rebuild 结果（内层循环不重算 converted），但换号到下一
+    // 账号 / 触发对冲竞速时循环顶会以 empty_hits>0 || fp_block_recent 重算激进
+    // 位——纯 11128 首拦两条件均假，激进意图被丢弃且主/对冲清洗强度不一致。
+    // 此处置位后循环顶与对冲重建统一沿用全力清洗
+    let mut force_aggressive = false;
+    let templates = super::wb_route::load_templates(&super::wb_route::WbView::wb(state.clone()));
+    // 工具别名表（issue #150）：sanitize 门控下请求侧正向改写 + 响应侧逆映射
+    // 回改（客户端按名匹配 tool_calls，单向改名即废）；表热更新、保存即生效
+    let tool_alias_rules =
+        super::wb_route::load_tool_alias_rules(&super::wb_route::WbView::wb(state.clone()));
+    let mut last_residual_note: Option<String> = None; // 残指纹自检按请求去重（issue #122 C3）
+    // 多候选改写种子基底（issue #122 方案 C1）：会话键 + 请求时间戳绑定请求，
+    // tried.len() 随换号轮换递增——跨重试候选必变
+    let seed_base = format!("{}#{}", sticky_conv, now_ts());
+
+    for _ in 0..MAX_ROTATE {
+        // 客户端断连检测：通道关闭即终止轮换/重试，不再占用账号并发槽。
+        // 审查 M5：断连也是请求终局，补记一行失败用量（未取号 → "none"，
+        // 与下方轮换耗尽收尾同口径），防用量页 requests 缺口
+        if tx.is_closed() {
+            // 审查修复（L1）：归因复用最近绑定账号（从未绑定才落 "none"）
+            let uid = last_bound_uid.as_deref().unwrap_or("none");
+            state.record_usage(
+                false, model, uid, key_id, false, true,
+                start_ts.elapsed().as_millis() as u64, 0, 0,
+            );
+            return;
+        }
+        // 取号：粘性命中优先（每请求仅首轮），否则按 Key 约束 + 调度策略；
+        // 换号重试后仅走策略
+        let mut picked = match first_pick.take() {
+            Some(p) => p,
+            None => match state
+                .pool
+                .pick_excluding_constrained(&tried, trae_allowed.as_ref(), trae_dedicated.as_deref())
+            {
+                Some(p) => p,
+                None => break,
+            },
+        };
+        tried.insert(picked.uid.clone());
+        // F-77 账号级在途计数：取号即绑定（换号时 bind_account 自动解绑旧账号）。
+        // 审查 P1-4 TOCTOU 收紧：普通候选 CAS 复核「在途 < 并发上限」，已满则
+        // 不发起请求换下一候选（不计错误不冷却）；over_limit 候选（专一/粘性
+        // 锁定、busy_fallback 降级）保留原无条件绑定语义
+        let bound = if picked.over_limit {
+            guard = guard.bind_account(state.pool.inflight_handle(&picked.uid));
+            true
+        } else {
+            guard.bind_account_cas(
+                state.pool.inflight_handle(&picked.uid),
+                state.pool.concurrency_limit(),
+            )
+        };
+        if !bound {
+            continue;
+        }
+        // 审查修复（L1）：绑定成功才更新「最近绑定账号」（CAS 拒绝的候选不算）
+        last_bound_uid = Some(picked.uid.clone());
+        *safe_lock(&state.active_uid) = Some(picked.uid.clone());
+
+        // 多候选改写种子（issue #122 方案 C1）：tried.len() 随换号轮换递增；
+        // 空完成后（empty_hits>0）、池级指纹拦截 TTL 内（issue #122 缺口2）
+        // 或 11128 强制清洗置位（force_aggressive）时追加激进清洗（方案 C2）
+        let seed = super::wb_payload::variant_seed(&seed_base, tried.len() as u64);
+        let mut converted = super::payload::prepare_llm_chat_body(
+            body_vec, &state.default_model, &picked.uid, &picked.device_id, &picked.machine_id,
+            // 模型目录（config_cache 缓存，热路径）：function 查表优先
+            &super::models_sync::load_models(&state.data_dir),
+            sanitize, &templates,
+            seed, empty_hits > 0 || super::wb_payload::fp_block_recent("trae") || force_aggressive,
+        );
+        // 工具别名正向改写（issue #150）：sanitize 门控；逆映射供响应侧回改
+        //（覆盖 tools/tool_choice/历史 tool_calls 三个透传点，零命中 None 直通）
+        let mut tool_alias: Option<std::collections::HashMap<String, String>> = None;
+        if sanitize {
+            tool_alias =
+                super::wb_payload::apply_tool_alias_forward(&mut converted, &tool_alias_rules);
+        }
+        // 残指纹自检（issue #122 方案 C3）：改写后首条 system 仍命中已知特征词
+        // → debug 日志（按请求去重），提示模板表需经 UI「指纹清洗」tab 热更新
+        if sanitize {
+            if let Some(note) = super::wb_payload::residual_fingerprint_note(&converted) {
+                if last_residual_note.as_deref() != Some(note.as_str()) {
+                    last_residual_note = Some(note.clone());
+                    state.logger.log_debug_line(format!(
+                        "[DEBUG] 残指纹自检命中: {note} pool=trae uid={}",
+                        picked.uid
+                    ));
+                }
+            }
+        }
+
+        // 分级重试（T2.2/F-33，与 wb_route 同一张表）：same_attempt 为同账号
+        // 重试计数，换号后随新账号归零；总轮换上限仍受 MAX_ROTATE 约束
+        let mut same_attempt: u32 = 0;
+        loop {
+            // TTFB 计时（请求发起 → 上游首行到达，与 wb_route 同语义）：
+            // AtomicU64 0 哨兵 = 尚未读到首行（首字超时等失败路径不产出 ttfb）
+            let ttfb_start = std::time::Instant::now();
+            let ttfb_us = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            match make_upstream_request(&picked.jwt, &picked.uid, &picked.device_id, &picked.machine_id, &converted) {
+                Ok((reader, primary_hdr)) => {
+                    // 首字超时 10s（T2.7/F-34）+ F-76③ 慢请求竞速对冲（Trae 池，
+                    // wb_route/qoder_route 同构）：首字节超阈值且有其他健康账号时
+                    // 向第二账号发对冲请求，先出首字者胜；阈值 0 = 纯首字超时（原语义）。
+                    // 双败/首字超时 → 冷却换号；首字节到达后正常流速不受限
+                    let mut win = match race_trae_first_byte(
+                        state, &picked.uid, reader, primary_hdr, &tried, trae_allowed.as_ref(),
+                        trae_dedicated.as_deref(), body_vec, sanitize, &templates,
+                        &tool_alias_rules,
+                        // 对冲重建沿用主请求的激进口径与种子（issue #122 C1/C2；
+                        // 11128 强制清洗后 force_aggressive 贯穿，主/对冲同强度）
+                        seed, empty_hits > 0 || super::wb_payload::fp_block_recent("trae") || force_aggressive,
+                    ) {
+                        Ok(w) => w,
+                        Err(()) => {
+                            state.pool.note_error(&picked.uid, ErrKind::Server);
+                            *safe_lock(&state.last_error) =
+                                Some(format!("uid={} first-byte timeout(10s)", picked.uid));
+                            // 每请求终态单行（审查问题6）：首字超时 → 换号是中间态，
+                            // 不落账（对齐 wb 流式路径），由终局分支统一落行
+                            state.logger.log_request(
+                                "trae", "POST", proto.log_path(), model, stream,
+                                504, &picked.uid, start_ts.elapsed().as_millis() as u64,
+                                &key_name, &state.pool.name_of(&picked.uid),
+                                Some("first byte timeout"),
+                            );
+                            if state.debug_enabled.load(std::sync::atomic::Ordering::Relaxed) {
+                                state.logger.log_debug(&picked.uid, &converted, None, 504, Some("first byte timeout"));
+                            }
+                            break; // 换号
+                        }
+                    };
+                    // 对冲计数落定 + guard 重绑（接管时生效账号 = 对冲账号）；
+                    // 后续记账/日志/粘性绑定均以生效账号 win_uid 为准
+                    guard = settle_trae_hedge(state, &mut win, guard, &picked.uid);
+                    let TraeRaceWin { lines: win_lines, uid: win_uid, upstream_hdr, read_slot, .. } = win;
+                    last_bound_uid = Some(win_uid.clone());
+                    // issue #251：metadata session_id 行级嗅探旁路——不改 sse
+                    // 解析管线，共享句柄在转换完成后取值供回查触发判据使用
+                    let (sniffed_lines, session_sniff) =
+                        super::trae_reconcile::SniffingLines::new(win_lines);
+                    // 首行打点包装：首次成功读到上游行即记录 ttfb（0 哨兵防重复
+                    // 覆盖；叠加首字超时包装，语义为「请求发起 → 首行到达」）
+                    let lines = {
+                        let ttfb_flag = ttfb_us.clone();
+                        sniffed_lines.map(move |l| {
+                            let _ = ttfb_flag.compare_exchange(
+                                0,
+                                ttfb_start.elapsed().as_micros() as u64,
+                                std::sync::atomic::Ordering::Relaxed,
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                            l
+                        })
+                    };
+                    // ttfb 包装产物为普通迭代器 → 桥接回可中断行源
+                    // （转发线程复用；转换循环的停滞期断连轮询语义不变）
+                    let lines = super::wb_upstream::InterruptibleLines::from_iterator(
+                        Box::new(lines) as Box<dyn Iterator<Item = String> + Send>,
+                    );
+                    // 连接成功 → 开始流式转换，mid-stream error 只冷却不轮换
+                    let (error_info, sent_any, up_usage) = match proto {
+                        Protocol::OpenAi => {
+                            let (e, s, u) =
+                                sse::stream_convert_lines(lines, tx.clone(), chat_id, tool_alias.as_ref());
+                            (e, s, u)
+                        }
+                        Protocol::OpenAiText => {
+                            let (e, s, u) =
+                                sse::stream_convert_text_lines(lines, tx.clone(), chat_id, model);
+                            (e, s, u)
+                        }
+                        Protocol::Anthropic => {
+                            let (e, s, u) = sse::stream_convert_anthropic_lines(
+                                lines, tx.clone(), chat_id, model, tool_alias.as_ref(),
+                            );
+                            (e, s, u)
+                        }
+                        Protocol::Responses => unreachable!("Responses 已在取号前拒绝"),
+                    };
+                    // 在记账、空完成和账号处置之前还原断流，保留真实业务错误。
+                    let error_info = wb_route::merge_transport_cut_info(error_info, &read_slot);
+                    let duration_ms = start_ts.elapsed().as_millis() as u64;
+                    // TTFB：首行到达耗时（未读到首行 → None，不输出该字段）
+                    let ttfb_ms = {
+                        let us = ttfb_us.load(std::sync::atomic::Ordering::Relaxed);
+                        if us == 0 { None } else { Some(us / 1000) }
+                    };
+                    // 用量记账（流式结束即落盘；F-76① TTFT 入账；对冲接管记生效账号）。
+                    // 每请求终态单行（审查问题6）：换号重试为中间态不落账，避免
+                    // requests 虚高——判定与下方换号分支同口径（空完成未流出 /
+                    // 账号级错误未流出）；终态（成功 / 就地收尾 / 错误透传）恰落一行
+                    let rotating = trae_stream_rotates(sent_any, error_info.as_ref());
+                    if !rotating {
+                        let (pt, ct) = up_usage.as_ref().map(extract_tokens).unwrap_or((0, 0));
+                        // M4 审查修复：缓存读 tokens 旁路入账（宽口径别名提取；
+                        // 上游未下发得 0 不入账，与 credits「不得伪造」口径一致）
+                        let sse_cached =
+                            up_usage.as_ref().map(super::wb_sse::cached_tokens_of).unwrap_or(0);
+                        state.record_usage_cached(
+                            super::usage::UsageBucket::Trae,
+                            sse_cached,
+                        );
+                        // issue #251 请求级缓存回查（判据 1 三条同判：本轮成功 +
+                        // prompt_tokens > 0 + SSE 未给出非零命中 + 有 session_id）：
+                        // 异步旁路调 get_session_usage 按 session 差值对账，
+                        // 结果入 reconciled_cached_tokens 独立维度（不阻塞主链路）
+                        if error_info.is_none() && pt > 0 && sse_cached == 0 {
+                            if let Some(sid) =
+                                super::trae_reconcile::take_session_id(&session_sniff)
+                            {
+                                super::trae_reconcile::spawn_reconcile(
+                                    state.clone(),
+                                    win_uid.clone(),
+                                    sid,
+                                    pt,
+                                );
+                            }
+                        }
+                        state.record_usage_ttfb(
+                            false, model, &win_uid, key_id, error_info.is_none(), true,
+                            duration_ms, pt, ct, ttfb_ms,
+                        );
+                    }
+                    if let Some((code, msg)) = error_info {
+                        // 传输层掐断哨兵（issue #158 报错A，P2-1）：上游 h2
+                        // RST_STREAM/连接重置掐断长流——与账号质量无关：不冷却、
+                        // 不解绑粘性、不计空完成指纹。须在 classify_solo_error
+                        // 之前预检（哨兵码经分类器会落 Server 误冷却）。按
+                        // sent_any 分流：
+                        // - 有内容被掐：sse 层已补收尾帧，客户端正常收完——
+                        //   就地收尾落账（success=false，诚实记账），结构化
+                        //   日志让「~5min 长流被掐」从不可见变可见
+                        // - 零内容被掐：错误帧未下发，换号重试（不落账，
+                        //   中间态与空完成换号同口径）
+                        if super::is_transport_cut(code, &msg) {
+                            cut_hits += 1;
+                            if sent_any {
+                                state.logger.log_request_ttfb(
+                                    "trae", "POST", proto.log_path(), model, stream,
+                                    200, &win_uid, duration_ms, ttfb_ms, &key_name,
+                                    &state.pool.name_of(&win_uid),
+                                    Some(&format!(
+                                        "长流被上游掐断（{}）→ 就地收尾 [upstream: {}]",
+                                        safe_slice(&msg, 160),
+                                        upstream_hdr
+                                    )),
+                                );
+                                if state.debug_enabled.load(std::sync::atomic::Ordering::Relaxed) {
+                                    state.logger.log_debug(&win_uid, &converted, None, 200, Some(&msg));
+                                }
+                                return;
+                            }
+                            state.logger.log_request_ttfb(
+                                "trae", "POST", proto.log_path(), model, stream,
+                                200, &win_uid, duration_ms, ttfb_ms, &key_name,
+                                &state.pool.name_of(&win_uid),
+                                Some(&format!(
+                                    "传输层掐断（未流出）→ 换号重试 [upstream: {}]",
+                                    upstream_hdr
+                                )),
+                            );
+                            break; // 退出重试循环 → 换号
+                        }
+                        if super::is_empty_completion(code, &msg) {
+                            // sent_any 护栏（对齐 qoder_route）：内容已流出时换号重发
+                            // 会向同一 SSE 流拼接第二份完整响应 → 就地收尾不再重试
+                            if sent_any {
+                                state.logger.log_request_ttfb(
+                                    "trae", "POST", proto.log_path(), model, stream,
+                                    200, &win_uid, duration_ms, ttfb_ms, &key_name,
+                                    &state.pool.name_of(&win_uid),
+                                    Some(&format!(
+                                        "空完成（内容已流出）→ 就地收尾 [upstream: {}]",
+                                        upstream_hdr
+                                    )),
+                                );
+                                return;
+                            }
+                            // 空完成（影子风控/上游异常，issue #57）：不冷却、不透传，
+                            // 换号重试（收尾帧未发，重试流可在同一连接续传）
+                            empty_hits += 1;
+                            state.logger.log_request_ttfb(
+                                "trae", "POST", proto.log_path(), model, stream,
+                                200, &win_uid, duration_ms, ttfb_ms, &key_name,
+                                &state.pool.name_of(&win_uid),
+                                Some(&format!(
+                                    "空完成 → 换号重试{} [upstream: {}]",
+                                    super::wb_payload::template_hit_note(),
+                                    upstream_hdr
+                                )),
+                            );
+                            break; // 退出重试循环 → 换号
+                        }
+                        let kind = classify_solo_error(code, &msg);
+                        if kind != ErrKind::None {
+                            state.pool.note_error(&win_uid, kind);
+                            *safe_lock(&state.last_error) =
+                                Some(format!("uid={} code={} msg={}", win_uid, code, msg));
+                            // issue #67：硬冷却/禁用类错误解绑该账号粘性
+                            if kind.unbinds_sticky() {
+                                state.trae_sticky.unbind_uid(&win_uid);
+                            }
+                        }
+                        // issue #67：流未开始（零内容流出）的账号级错误 → 换号重试
+                        // （对齐空完成分支：错误帧未下发，重试流可在同一连接续传；
+                        // ErrKind::None 属请求级错误，换号无意义，照旧延迟透传）
+                        if rotating {
+                            state.logger.log_request_ttfb(
+                                "trae", "POST", proto.log_path(), model, stream,
+                                200, &win_uid, duration_ms, ttfb_ms, &key_name,
+                                &state.pool.name_of(&win_uid),
+                                Some(&format!("{} → 换号重试", msg)),
+                            );
+                            if state.debug_enabled.load(std::sync::atomic::Ordering::Relaxed) {
+                                state.logger.log_debug(&win_uid, &converted, None, 200, Some(&msg));
+                            }
+                            break; // 退出重试循环 → 换号
+                        }
+                        if !sent_any {
+                            // 流未开始：错误延迟下发（sse 层未透传，由这里统一发）
+                            send_stream_error(tx, proto, code, &msg);
+                        }
+                        state.logger.log_request_ttfb(
+                            "trae", "POST", proto.log_path(), model, stream,
+                            200, &win_uid, duration_ms, ttfb_ms, &key_name,
+                            &state.pool.name_of(&win_uid), Some(&msg),
+                        );
+                        if state.debug_enabled.load(std::sync::atomic::Ordering::Relaxed) {
+                            state.logger.log_debug(&win_uid, &converted, None, 200, Some(&msg));
+                        }
+                    } else {
+                        state.pool.note_success(&win_uid);
+                        // 绑定会话→账号粘性（仅 clean success；save 1s 节流；
+                        // 对冲接管时绑定生效账号，会话后续粘住实际服务者）
+                        if sticky_usable {
+                            state.trae_sticky.bind(&sticky_key, &win_uid, &sticky_conv, now_ts() as i64);
+                            state.trae_sticky.save(&state.data_dir);
+                        }
+                        state.logger.log_request_ttfb(
+                            "trae", "POST", proto.log_path(), model, stream,
+                            200, &win_uid, duration_ms, ttfb_ms, &key_name,
+                            &state.pool.name_of(&win_uid), None,
+                        );
+                        if state.debug_enabled.load(std::sync::atomic::Ordering::Relaxed) {
+                            state.logger.log_debug(&win_uid, &converted, None, 200, None);
+                        }
+                    }
+                    return; // 流式结束后直接返回
+                }
+                Err((status, resp_body, retry_after)) => {
+                    // 11128 渠道风控（issue #57）：按请求指纹拦截、与账号/模型无关，
+                    // 换号无意义。清洗未启用时强制清洗后同号重试一次；已清洗仍命中
+                    // → 走下方 retry_plan 原样 Fatal（需更新 wb_template_map.json）
+                    if status == 400 && super::retry::is_illegal_channel_error(&resp_body) {
+                        if !sanitize {
+                            sanitize = true;
+                            // 激进口径贯穿（issue #122 缺口3）：置位后换号/对冲重建
+                            // 仍全力清洗，不被循环顶重算丢弃
+                            force_aggressive = true;
+                            state.logger.log_sched_event(&format!(
+                                "11128 强制清洗重试{}", super::wb_payload::template_hit_note()
+                            ));
+                            // aggressive=true（issue #122 缺口3）：11128 是显式
+                            // 指纹确认，强制清洗即全力清洗（激进规则一并生效）
+                            converted = super::payload::prepare_llm_chat_body(
+                                body_vec, &state.default_model, &picked.uid, &picked.device_id, &picked.machine_id,
+                                &super::models_sync::load_models(&state.data_dir),
+                                true, &templates,
+                                seed, true,
+                            );
+                            // 11128 强制清洗后别名改写同步重放（issue #150）：
+                            // rebuild 以原始 body_vec 为基，逆映射按新表重算
+                            tool_alias =
+                                super::wb_payload::apply_tool_alias_forward(&mut converted, &tool_alias_rules);
+                            std::thread::sleep(std::time::Duration::from_millis(200));
+                            // 断连检测：重试等待期间客户端离开则终止（审查 M5：补记失败终态用量）
+                            if tx.is_closed() {
+                                state.record_usage(
+                                    false, model, &picked.uid, key_id, false, stream,
+                                    start_ts.elapsed().as_millis() as u64, 0, 0,
+                                );
+                                return;
+                            }
+                            continue;
+                        }
+                        // 清洗已启用仍命中（issue #99 诊断闭环）：落原始指纹样本
+                        // + 按请求去重（换号轮换重复命中样本恒定）；Fatal 透传前
+                        // 附排查指引（仅日志，客户端响应体不变）
+                        let sample = super::wb_payload::fingerprint_sample(body_vec);
+                        if last_11128_sample.as_deref() != Some(sample.as_str()) {
+                            last_11128_sample = Some(sample.clone());
+                            let note = super::wb_payload::template_hit_note();
+                            state.logger.log_sched_event(&format!(
+                                "11128 指纹样本: {}{}",
+                                sample, note
+                            ));
+                            // issue #125 增强：同步入内存样本环形缓冲（UI「指纹清洗」tab 一键生成规则）
+                            super::wb_payload::record_fingerprint_sample(
+                                "11128",
+                                "trae",
+                                &sample,
+                                &note,
+                            );
+                            state.logger.log_sched_event(
+                                "11128 清洗已启用仍被拦截：模板需更新（UI「指纹清洗」tab 热更新 wb_template_map.json），指纹样本见上方日志",
+                            );
+                        }
+                    }
+                    // 分级重试策略表（T2.2/F-33 v1.2，与 wb_route 保持一致）
+                    match retry_plan(status, &resp_body, same_attempt, retry_after) {
+                        RetryAction::RetrySame { delay_ms } => {
+                            // 同账号重试：不 note_error 不冷却
+                            same_attempt += 1;
+                            std::thread::sleep(std::time::Duration::from_millis(delay_ms.min(60_000)));
+                            // 断连检测：重试等待期间客户端离开则终止（审查 M5：补记失败终态用量）
+                            if tx.is_closed() {
+                                state.record_usage(
+                                    false, model, &picked.uid, key_id, false, stream,
+                                    start_ts.elapsed().as_millis() as u64, 0, 0,
+                                );
+                                return;
+                            }
+                            continue;
+                        }
+                        RetryAction::SwitchKey => {
+                            // Trae 401 自愈（issue #27 方案 B，对齐 wb_route T2.6）：
+                            // 强制刷新一次凭证后同号重试（每请求每账号一次）；成功则
+                            // 不冷却不换号。失败/无回调维持原「note_error + 换号」语义。
+                            if status == 401
+                                && !refreshed_401.contains(&picked.uid)
+                                && state.trae_jwt_refresh.is_some()
+                            {
+                                refreshed_401.insert(picked.uid.clone());
+                                let refresh = state.trae_jwt_refresh.as_ref().unwrap();
+                                match refresh(&picked.uid) {
+                                    Ok(new_jwt) => {
+                                        let clean = new_jwt
+                                            .strip_prefix("Cloud-IDE-JWT ")
+                                            .unwrap_or(&new_jwt)
+                                            .trim()
+                                            .to_string();
+                                        state.pool.update_jwt(&picked.uid, &clean);
+                                        picked.jwt = clean;
+                                        same_attempt += 1;
+                                        continue; // 同号重试（新 JWT）
+                                    }
+                                    Err(e) => {
+                                        state.logger.log_request(
+                                            "trae", "POST", proto.log_path(), model, stream,
+                                            status, &picked.uid, start_ts.elapsed().as_millis() as u64,
+                                            &key_name, &state.pool.name_of(&picked.uid),
+                                            Some(&format!("401 自愈刷新失败: {}", e)),
+                                        );
+                                    }
+                                }
+                            }
+                            let kind = classify_error(status, &resp_body);
+                            // issue #178：429 带上游 Retry-After（秒）时以其为账号解冻时刻；
+                            // ErrKind::None 属请求级错误，不落池（对齐 solo 路径守卫）
+                            if kind != ErrKind::None {
+                                state.pool.note_error_retry_after(&picked.uid, kind, retry_after);
+                            }
+                            // issue #67：硬冷却/禁用类错误解绑该账号粘性
+                            if kind.unbinds_sticky() {
+                                state.trae_sticky.unbind_uid(&picked.uid);
+                            }
+                            let preview = safe_slice(&resp_body, 200);
+                            *safe_lock(&state.last_error) =
+                                Some(format!("uid={} status={} body={}", picked.uid, status, preview));
+                            // 每请求终态单行（审查问题6）：SwitchKey → 换号是中间态，
+                            // 不落账（对齐 wb 流式路径），由终局分支统一落行
+                            state.logger.log_request(
+                                "trae", "POST", proto.log_path(), model, stream,
+                                status, &picked.uid, start_ts.elapsed().as_millis() as u64,
+                                &key_name, &state.pool.name_of(&picked.uid),
+                                Some(&format!("upstream status={}", status)),
+                            );
+                            if state.debug_enabled.load(std::sync::atomic::Ordering::Relaxed) {
+                                state.logger.log_debug(&picked.uid, &converted, Some(resp_body.as_bytes()), status, Some(&preview));
+                            }
+                            break; // 换号（same_attempt 随新账号归零）
+                        }
+                        RetryAction::Fatal => {
+                            // 不冷却：请求本身问题（换号无意义），终止并透传上游错误体
+                            let msg = format!("upstream {} error: {}", status, safe_slice(&resp_body, 300));
+                            // 终态记账补齐（审查问题6，对齐 wb_route Fatal F3 口径）：
+                            // Fatal 是请求终局，此前仅 log_request 导致用量统计页缺口
+                            state.record_usage(
+                                false, model, &picked.uid, key_id, false, stream,
+                                start_ts.elapsed().as_millis() as u64, 0, 0,
+                            );
+                            state.logger.log_request(
+                                "trae", "POST", proto.log_path(), model, stream,
+                                status, &picked.uid, start_ts.elapsed().as_millis() as u64,
+                                &key_name, &state.pool.name_of(&picked.uid),
+                                Some(&msg),
+                            );
+                            if state.debug_enabled.load(std::sync::atomic::Ordering::Relaxed) {
+                                state.logger.log_debug(&picked.uid, &converted, Some(resp_body.as_bytes()), status, Some(&msg));
+                            }
+                            send_stream_error(tx, proto, status as i64, &msg);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 所有账号不可用（空完成/传输掐断主导 → 明示对应归因，否则维持原文案）
+    let duration_ms = start_ts.elapsed().as_millis() as u64;
+    let (healthy_total, _) = state.pool.selectable_stats_in(None, false);
+    let (hard_credit_cnt, _) = state.pool.hard_credit_stats();
+    let (exhaust_msg, exhaust_tag) =
+        exhaust_message_with_transport_cut(
+            empty_hits, tried.len(), healthy_total, hard_credit_cnt, cut_hits, "trae",
+        );
+    // 池级指纹拦截短记忆（issue #122 缺口2）：空完成主导（指纹拦截）才标记，
+    // TTL 内同池新请求直接激进起步，不再从零试探烧账号
+    super::wb_payload::mark_channel_fp_block("trae", exhaust_tag == "CHANNEL_FINGERPRINT_BLOCK");
+    // 503 请求行前移到移交块之前（M-2 口径与 wb/qoder 三池同构：移交成功同样
+    // 留行 = 本池尝试记录）
+    state.logger.log_request(
+        "trae", "POST", proto.log_path(), model, stream,
+        503, "none", duration_ms, &key_name, "",
+        Some(&exhaust_msg),
+    );
+    // 只有零输出轮换耗尽能到这里。接收池接管终态，移交成功不补 none 行。
+    if !fallback.is_empty() && !tx.is_closed()
+        && super::cross_pool::continue_stream_on_next_pool(
+            state, "trae", fallback, request, proto, key_id, chat_id, tx, guard, encoded, start_ts,
+        )
+    {
+        return;
+    }
+    state.record_usage(false, model, "none", key_id, false, true, duration_ms, 0, 0);
+    let diag = state.pool.diagnose();
+    let diag_summary: Vec<String> = diag
+        .iter()
+        .map(|d| {
+            let credits_str = d.credits.map(|c| format!("{:.0}", c)).unwrap_or_else(|| "N/A".to_string());
+            let cd_str = if d.until > 0 { format!(",cd={}s", d.until.saturating_sub(now_ts() as i64)) } else { String::new() };
+            let exp_str = d.credits_expire_at.filter(|&e| e > 0).map(|e| format!(",exp={}", e)).unwrap_or_default();
+            let dis_str = if d.disabled { ",DIS" } else { "" };
+            format!("{}({}:{},cr={}{}{}{})", d.name, d.uid.get(..8).unwrap_or(&d.uid), d.reason, credits_str, cd_str, exp_str, dis_str)
+        })
+        .collect();
+    // 写入 app.log 供排查
+    {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let local_ts = now + 8 * 3600;
+        let h = (local_ts % 86400) / 3600;
+        let m = (local_ts % 3600) / 60;
+        let s = local_ts % 60;
+        // issue #99 ① + #125 增强：影子风控收尾采样入内存环形缓冲（kind=empty），
+        // 并返回日志注记供反查漏网触发句
+        let sample_note = super::wb_payload::empty_sample_note(&exhaust_tag, "trae", body_vec);
+        let diag_line = format!(
+            "{exhaust_tag} [{:02}:{:02}:{:02}] tried={} empty_hits={} cut_hits={} pool=trae reasons=[{}]{}",
+            h, m, s, tried.len(), empty_hits, cut_hits, diag_summary.join(", "), sample_note,
+        );
+        state.logger.log_debug_line(format!("[DEBUG] {diag_line}"));
+    }
+    match proto {
+        Protocol::OpenAi | Protocol::OpenAiText => {
+            let err_body = json!({
+                "error": {"message": exhaust_msg, "type": "api_error", "code": "no_healthy_account"}
+            });
+            let _ = tx.blocking_send(Ok(bytes::Bytes::from(format!(
+                "data: {}\n\n",
+                err_body
+            ))));
+            let _ = tx.blocking_send(Ok(bytes::Bytes::from("data: [DONE]\n\n")));
+        }
+        Protocol::Anthropic => {
+            let err = json!({
+                "type": "error",
+                "error": {
+                    "type": "api_error",
+                    "message": exhaust_msg,
+                },
+            });
+            let _ = tx.blocking_send(Ok(bytes::Bytes::from(format!(
+                "event: error\ndata: {}\n\n",
+                err
+            ))));
+        }
+        Protocol::Responses => unreachable!("Responses 已在取号前拒绝"),
+    }
+}
+
 // ==================== Non-streaming ====================
 
 async fn aggregate_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, stream: bool, start_ts: std::time::Instant, proto: Protocol, key_id: String, guard: InflightGuard) -> Response {
     // P2 修复：聚合含分级重试（RetrySame 退避 std::thread::sleep 最长 60s×N），
     // 长阻塞占主池会饿死鉴权等短任务，迁入 stream_runtime 专用阻塞池
-    let result = run_trae_aggregate_inner(state, body_vec, model, stream, start_ts, proto, key_id, guard, Vec::new(), TraeAggregateSink::Json).await;
+    let request = StreamBody::new(body_vec, &model, None);
+    let result = run_trae_aggregate_inner(
+        state, request, model, stream, start_ts, proto, key_id, guard, Vec::new(), TraeAggregateSink::Json,
+    ).await;
 
     match result {
         Ok(resp) => Response::builder()
@@ -3000,7 +3031,7 @@ pub(crate) enum TraeAggregateSink {
 #[allow(clippy::too_many_arguments)]
 async fn run_trae_aggregate_inner(
     state: Arc<ApiSharedState>,
-    body_vec: Vec<u8>,
+    request: StreamBody,
     model: String,
     stream: bool,
     start_ts: std::time::Instant,
@@ -3017,6 +3048,7 @@ async fn run_trae_aggregate_inner(
     let result = super::stream_runtime().spawn_blocking(move || {
         // inflight guard 随后台任务存续至聚合完成（§4.5）；F-77 取号后绑定账号级计数
         let mut guard = guard;
+        let body_vec = request.current.as_ref();
         // 请求日志附带的 API Key 展示名（匿名/未知 → 空串，日志显示 "-"）
         let key_name = super::api_keys::key_name_for(&state.data_dir, &key_id);
         // 会话→账号粘性（per-pool 三参数批次，与流式路径同构）：显式
@@ -3024,7 +3056,7 @@ async fn run_trae_aggregate_inner(
         // 上游不含粘性账号时忽略粘性
         // issue #138 P0：sticky 键窄探测——不再整包解析 DOM，仅提取会话键所需
         // 字段（conversation_id + 前 3 条消息），大 body 下省 3~6 倍解析放大
-        let sticky_key = SessionKey::from_slice(&body_vec);
+        let sticky_key = SessionKey::from_slice(body_vec);
         // 空指纹（无 messages / 无 conversation_id）不可粘
         let sticky_usable = !sticky_key.cache_key().ends_with(':');
         let sticky0: Option<(String, bool)> = if sticky_usable {
@@ -3122,7 +3154,7 @@ async fn run_trae_aggregate_inner(
             // 或 11128 强制清洗置位（force_aggressive）时追加激进清洗（方案 C2）
             let seed = super::wb_payload::variant_seed(&seed_base, tried.len() as u64);
             let mut converted = super::payload::prepare_llm_chat_body(
-                &body_vec, &state.default_model, &picked.uid, &picked.device_id, &picked.machine_id,
+                body_vec, &state.default_model, &picked.uid, &picked.device_id, &picked.machine_id,
                 // 模型目录（config_cache 缓存，热路径）：function 查表优先
                 &super::models_sync::load_models(&state.data_dir),
                 sanitize, &templates,
@@ -3367,7 +3399,7 @@ async fn run_trae_aggregate_inner(
                                 // aggressive=true（issue #122 缺口3）：11128 是显式
                                 // 指纹确认，强制清洗即全力清洗（激进规则一并生效）
                                 converted = super::payload::prepare_llm_chat_body(
-                                    &body_vec, &state.default_model, &picked.uid, &picked.device_id, &picked.machine_id,
+                                    body_vec, &state.default_model, &picked.uid, &picked.device_id, &picked.machine_id,
                                     &super::models_sync::load_models(&state.data_dir),
                                     true, &templates,
                                     seed, true,
@@ -3382,7 +3414,7 @@ async fn run_trae_aggregate_inner(
                             // 清洗已启用仍命中（issue #99 诊断闭环）：落原始指纹样本
                             // + 按请求去重（换号轮换重复命中样本恒定）；Fatal 透传前
                             // 附排查指引（仅日志，客户端响应体不变）
-                            let sample = super::wb_payload::fingerprint_sample(&body_vec);
+                            let sample = super::wb_payload::fingerprint_sample(body_vec);
                             if last_11128_sample.as_deref() != Some(sample.as_str()) {
                                 last_11128_sample = Some(sample.clone());
                                 let note = super::wb_payload::template_hit_note();
@@ -3526,7 +3558,7 @@ async fn run_trae_aggregate_inner(
                         Protocol::Responses => format!("resp_{}", now_ts()),
                     };
                     let ok = super::cross_pool::continue_stream_on_next_pool(
-                        &state, "trae", &fallback, &body_vec, proto, &key_id, &chat_id, tx,
+                        &state, "trae", &fallback, &request, proto, &key_id, &chat_id, tx,
                         guard, &std::collections::HashSet::new(), start_ts,
                     );
                     if ok {
@@ -3551,7 +3583,7 @@ async fn run_trae_aggregate_inner(
         {
             // issue #99 ① + #125 增强：影子风控收尾采样入内存环形缓冲（kind=empty），
             // 并返回日志注记供反查漏网触发句
-            let sample_note = super::wb_payload::empty_sample_note(&exhaust_tag, "trae", &body_vec);
+            let sample_note = super::wb_payload::empty_sample_note(&exhaust_tag, "trae", body_vec);
             state.logger.log_debug_line(format!(
                 "[DEBUG] {exhaust_tag}(non-stream) tried={} empty_hits={} cut_hits={} pool=trae reasons=[{}]{}",
                 tried.len(), empty_hits, cut_hits, diag_summary.join(", "), sample_note,
@@ -3654,9 +3686,9 @@ fn send_trae_pseudo_error_frame(
 /// 成功后按 proto 合成 SSE 下发——流内 4054/断流/空完成全部可无损换号重试
 ///（原流式路径流中报错只能透传给客户端）。keep-alive 注释帧间隔复用全局
 /// pseudo_keepalive_secs（issue #213 同款，防中间层空闲超时断连）
-pub(crate) fn trae_pseudo_stream_chat(
+fn trae_pseudo_stream_chat(
     state: Arc<ApiSharedState>,
-    body_vec: Vec<u8>,
+    body_vec: StreamBody,
     model: String,
     start_ts: std::time::Instant,
     proto: Protocol,
@@ -3753,6 +3785,8 @@ impl Drop for TraeHedgeLease {
 
 /// 首字竞速胜者信息（镜像 wb_route::RaceWin）：生效账号 + 对冲计数租约
 struct TraeRaceWin {
+    // 行源经 Box、嗅探和 TTFB 桥接后只剩 EOF，读错误由胜者的共享槽带回。
+    read_slot: super::wb_upstream::ReadErrSlot,
     lines: Box<dyn Iterator<Item = String> + Send>,
     /// 生效账号 uid（对冲接管时为对冲账号）
     uid: String,
@@ -3794,8 +3828,11 @@ fn race_trae_first_byte(
     // issue #138 P1：大 body 跳过首字对冲——对冲请求体需按账号整包重建
     // （device/machine id 逐账号注入），大包下内存瞬时翻倍，得不偿失
     if hedge_ms == 0 || body_vec.len() > HEDGE_SKIP_BODY_BYTES {
-        let lines = super::wb_upstream::lines_with_first_byte_timeout(reader)?;
+        let read_slot = super::wb_upstream::new_read_err_slot();
+        let lines = super::wb_upstream::lines_with_first_byte_timeout_tracked(reader, read_slot.clone())
+            .map_err(|_| ())?;
         return Ok(TraeRaceWin {
+            read_slot,
             lines,
             uid: primary_uid.to_string(),
             hedge: None,
@@ -3872,6 +3909,7 @@ fn race_trae_first_byte(
                 }
             }
             Ok(TraeRaceWin {
+                read_slot: out.read_slot,
                 lines: out.lines,
                 uid,
                 hedge: out.hedge,
@@ -4729,6 +4767,122 @@ mod tests {
         assert!(anthropic_model_fallback(&f.state, "brand-new-model[1m]").is_none());
         // 模型名恰为默认模型 → None（不产生无意义改写）
         assert!(anthropic_model_fallback(&f.state, "deepseek-v4-flash").is_none());
+    }
+
+    #[test]
+    fn trae_read_cut_survives_bridge_and_only_retries_before_output() {
+        struct Reset;
+        impl Read for Reset {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("h2 RST_STREAM"))
+            }
+        }
+
+        let f = wl_fixture("handoff_cut");
+        let reader = std::io::Cursor::new(b": keep-alive\n\n").chain(Reset);
+        let win = race_trae_first_byte(
+            &f.state, "test", Box::new(reader), String::new(), &HashSet::new(),
+            None, None, b"{}", false, &[], &[], 0, false,
+        ).unwrap();
+        let lines = super::super::wb_upstream::InterruptibleLines::from_iterator(win.lines);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let (error, sent, _) = sse::stream_convert_lines(lines, tx, "chatcmpl-test", None);
+        let error = wb_route::merge_transport_cut_info(error, &win.read_slot).unwrap();
+        assert!(super::super::is_transport_cut(error.0, &error.1));
+        assert!(!sent && rx.try_recv().is_err());
+        assert!(trae_stream_rotates(false, Some(&error)));
+        assert!(!trae_stream_rotates(true, Some(&error)));
+        assert!(!trae_stream_rotates(false, Some(&(4001, "param invalid".into()))));
+    }
+
+    fn stream_candidate(pool: TargetPool, model: &str) -> dispatch::PoolCandidate {
+        dispatch::PoolCandidate {
+            pool,
+            model: model.into(),
+            effort_hint: None,
+            max_mode_hint: false,
+        }
+    }
+
+    #[test]
+    fn trae_handoff_recomputes_model_effort_and_max_from_original() {
+        let f = wl_fixture("handoff_body");
+        f.state.wb_default_thinking.store(true, std::sync::atomic::Ordering::Relaxed);
+        let raw = br#"{"model":"glm-5.3-max","messages":[]}"#;
+        let request = StreamBody::new(raw.to_vec(), "glm-5.3-max", None);
+        let wb = request.for_pool(&f.state, &stream_candidate(TargetPool::Buddy, "wb-model"));
+        let wb_json: Value = serde_json::from_slice(&wb.current).unwrap();
+        assert_eq!(wb_json["reasoning_effort"], "high");
+
+        let mut cand = stream_candidate(TargetPool::Trae, "glm-5.3");
+        cand.effort_hint = Some("low".into());
+        cand.max_mode_hint = true;
+        let trae = wb.for_pool(&f.state, &cand);
+        let body: Value = serde_json::from_slice(&trae.current).unwrap();
+        assert_eq!(body["model"], "glm-5.3");
+        assert_eq!(body["reasoning_effort_level"], "light");
+        assert_eq!(body["is_max_mode"], true);
+        assert!(body.get("reasoning_effort").is_none());
+
+        // 下一池也必须从原文起步，不能继承 Trae 的 model / wire / Max Mode。
+        let qoder = trae.for_pool(&f.state, &stream_candidate(TargetPool::Qoder, "qoder-model"));
+        assert_eq!(qoder.current.as_ref(), raw.as_slice());
+
+        // 表外模型不会把 WB 默认 high 当成用户显式请求进行填充。
+        let other = wb.for_pool(&f.state, &stream_candidate(TargetPool::Trae, "deepseek-v4-flash"));
+        let body: Value = serde_json::from_slice(&other.current).unwrap();
+        assert!(body.get("reasoning_effort_level").is_none());
+    }
+
+    #[test]
+    fn trae_handoff_preserves_client_effort_and_anthropic_opt_out() {
+        let f = wl_fixture("handoff_explicit");
+        f.state.wb_default_thinking.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut cand = stream_candidate(TargetPool::Trae, "glm-5.3");
+        cand.effort_hint = Some("high".into());
+        let request = StreamBody::new(
+            br#"{"model":"glm-5.3","reasoning_effort":"xhigh"}"#.to_vec(),
+            "glm-5.3", Some("xhigh".into()),
+        );
+        let body = request.for_pool(&f.state, &cand);
+        let json: Value = serde_json::from_slice(&body.current).unwrap();
+        assert_eq!(json["reasoning_effort_level"], "extra_high");
+
+        let peek = json!({"model":"glm-5.3","messages":[],"thinking":{"type":"disabled"}});
+        let internal = super::super::payload::anthropic_to_openai(&serde_json::to_vec(&peek).unwrap());
+        let request = StreamBody::new(internal, "glm-5.3", anthropic_effort(&peek));
+        let mut wb = stream_candidate(TargetPool::BuddyAi, "glm-5.3");
+        wb.effort_hint = Some("high".into());
+        let body = request.for_pool(&f.state, &wb).for_pool(&f.state, &cand);
+        let json: Value = serde_json::from_slice(&body.current).unwrap();
+        assert!(json.get("reasoning_effort_level").is_none());
+        assert!(json.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn exhausted_trae_handoff_only_last_pool_accounts_and_releases_guard() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let f = wl_fixture("handoff_empty");
+        let request = StreamBody::new(br#"{"model":"glm-5.3","messages":[]}"#.to_vec(), "glm-5.3", None);
+        let chain = [
+            stream_candidate(TargetPool::Trae, "glm-5.3"),
+            stream_candidate(TargetPool::Buddy, "glm-5.3"),
+        ];
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let previous = Arc::new(AtomicU32::new(0));
+        let guard = f.state.inflight_guard().bind_account(previous.clone());
+        assert!(super::super::cross_pool::continue_stream_on_next_pool(
+            &f.state, "codearts", &chain, &request, Protocol::OpenAi, "anonymous",
+            "chatcmpl-test", &tx, guard, &HashSet::new(), std::time::Instant::now(),
+        ));
+        assert_eq!(previous.load(Ordering::Relaxed), 0);
+        assert_eq!(f.state.inflight.load(Ordering::Relaxed), 0);
+        let usage = f.state.usage.lock().unwrap();
+        assert!(usage.days.is_empty());
+        assert_eq!(usage.wb_days.values().map(|d| d.total.requests).sum::<u64>(), 1);
+        assert!(String::from_utf8_lossy(&rx.try_recv().unwrap().unwrap()).contains("no_healthy_account"));
+        assert_eq!(rx.try_recv().unwrap().unwrap().as_ref(), b"data: [DONE]\n\n");
+        assert!(rx.try_recv().is_err());
     }
 
     // ==================== issue #31 T3.2/T3.3：Trae effort wire ====================

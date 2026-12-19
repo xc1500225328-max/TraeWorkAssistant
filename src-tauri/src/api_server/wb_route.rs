@@ -990,7 +990,7 @@ impl Drop for HedgeLease {
 /// 桥 EOF，读错误须由路由层从槽取出。仅覆盖「无错误」与「空完成哨兵」两种占位
 /// ——流内业务错误帧的 error_info 更具诊断价值，保留不覆盖。
 /// 返回 Some(哨兵) 表示该流/聚合被传输层掐断。
-fn merge_transport_cut_info(
+pub(super) fn merge_transport_cut_info(
     error_info: Option<(i64, String)>,
     read_slot: &wb_upstream::ReadErrSlot,
 ) -> Option<(i64, String)> {
@@ -1270,10 +1270,10 @@ pub(crate) fn budget_retry_round(
     }
 }
 
-pub fn wb_stream_chat(
+pub(super) fn wb_stream_chat(
     state: Arc<ApiSharedState>,
     buddy_ai: bool,
-    body_vec: Vec<u8>,
+    request: super::cross_pool::StreamBody,
     model: String,
     start_ts: Instant,
     proto: Protocol,
@@ -1327,7 +1327,7 @@ pub fn wb_stream_chat(
 
         // wb 族池视图（§3.2）：Buddy（CN）/ BuddyAI（Intl）共用执行内核
         let view = WbView::new(state, buddy_ai);
-        run_wb_stream(&view, &body_vec, &model, proto, &key_id, &chat_id, &tx, start_ts, guard, &encoded, &fallback);
+        run_wb_stream(&view, &request, &model, proto, &key_id, &chat_id, &tx, start_ts, guard, &encoded, &fallback);
     });
 
     let stream = ReceiverStream::new(rx);
@@ -1349,10 +1349,10 @@ pub fn wb_stream_chat(
 /// proto 合成 SSE 下发；本池耗尽走跨池兜底移交（无 fallback / 移交失败
 /// 则按 proto 发错误帧收尾）。签名与 wb_stream_chat 同构。
 #[allow(clippy::too_many_arguments)]
-pub fn wb_pseudo_stream(
+pub(super) fn wb_pseudo_stream(
     state: Arc<ApiSharedState>,
     buddy_ai: bool,
-    body_vec: Vec<u8>,
+    request: super::cross_pool::StreamBody,
     model: String,
     start_ts: Instant,
     proto: Protocol,
@@ -1413,7 +1413,7 @@ pub fn wb_pseudo_stream(
         // 内核内发帧，此处无需再处理
         let _ = run_wb_aggregate_inner(
             &view,
-            &body_vec,
+            &request,
             &model,
             &key_id,
             true, // 伪流式对外是流，记账 is_stream 口径与流式路径一致
@@ -1440,9 +1440,9 @@ pub fn wb_pseudo_stream(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run_wb_stream(
+pub(super) fn run_wb_stream(
     state: &WbView,
-    body_vec: &[u8],
+    request: &super::cross_pool::StreamBody,
     model: &str,
     proto: Protocol,
     key_id: &str,
@@ -1453,6 +1453,7 @@ pub(crate) fn run_wb_stream(
     encoded: &std::collections::HashSet<String>,
     fallback: &[super::dispatch::PoolCandidate],
 ) {
+    let body_vec = request.current.as_ref();
     // 请求日志附带的 API Key 展示名（匿名/未知 → 空串，日志显示 "-"）
     let key_name = super::api_keys::key_name_for(&state.data_dir, key_id);
     // issue #138 P0：peek DOM 用完即弃——块内一次性提取 sticky/longctx 提示与
@@ -1671,7 +1672,7 @@ pub(crate) fn run_wb_stream(
                     // 由接收池落终态用量（含真实账号），本池不再补 "none" 行，
                     // 避免同一请求两条用量行（双记账）
                     if !fallback.is_empty() && !tx.is_closed() {
-                        if super::cross_pool::continue_stream_on_next_pool(&state.state, state.pool_label(), fallback, body_vec, proto, key_id, chat_id, tx, guard, encoded, start_ts) {
+                        if super::cross_pool::continue_stream_on_next_pool(&state.state, state.pool_label(), fallback, request, proto, key_id, chat_id, tx, guard, encoded, start_ts) {
                             return;
                         }
                     }
@@ -1844,7 +1845,7 @@ pub(crate) fn run_wb_stream(
                                 // 不落双账）；本函数直接返回，外层 ticker 随闭包结束退出
                                 let _ = run_wb_aggregate_inner(
                                     state,
-                                    body_vec,
+                                    request,
                                     model,
                                     key_id,
                                     true, // 客户端视角仍是流式请求（记账口径与流式一致）
@@ -2031,7 +2032,12 @@ pub(crate) fn run_wb_stream(
                                 *safe_lock(&state.last_error) =
                                     Some(format!("wb uid={} code={} msg={}", win_uid, code, msg));
                             }
-                            if !sent_any {
+                            if !sent_any && kind == ErrKind::None {
+                                // 请求级错误（4001 等）不能经轮换耗尽进入跨池移交。
+                                state.record_usage_bucket(state.usage_bucket(), model, win_uid, key_id,
+                                    false, true, duration_ms, 0, 0);
+                                send_stream_error_wb(tx, proto, code, &msg);
+                            } else if !sent_any {
                                 // 流未开始：错误不下发，允许换号重试
                                 break;
                             }
@@ -2040,7 +2046,7 @@ pub(crate) fn run_wb_stream(
                                 duration_ms, Some(ttfb_ms), &key_name,
                                 &state.route_pool().name_of(win_uid), Some(&msg),
                             );
-                            return; // 已有数据流出：就地收尾
+                            return; // 已有数据流出或请求级错误：就地收尾
                         }
                         None => {
                             if failed_inline {
@@ -2242,9 +2248,9 @@ pub(crate) enum AggregateOutcome {
 /// 11128 处置、retry_plan 分级重试、对冲竞速、空完成换号、TTFT 记账、
 /// 耗尽收尾全部零改动；fallback 参数 S5 已接线——仅 Sse 出口在本池轮换
 /// 耗尽时走跨池移交（Json 出口恒传空链，行为不变）。
-pub(crate) fn run_wb_aggregate_inner(
+pub(super) fn run_wb_aggregate_inner(
     view: &WbView,
-    body_vec: &[u8],
+    request: &super::cross_pool::StreamBody,
     model: &str,
     key_id: &str,
     stream: bool,
@@ -2254,6 +2260,7 @@ pub(crate) fn run_wb_aggregate_inner(
     fallback: Vec<super::dispatch::PoolCandidate>,
     sink: AggregateSink,
 ) -> Result<AggregateOutcome, String> {
+    let body_vec = request.current.as_ref();
     let state = view;
     // inflight guard 随后台任务存续至聚合完成（§4.5）；F-77 取号后绑定账号级计数
     // wb 族池视图（§3.2）：Buddy（CN）/ BuddyAI（Intl）共用执行内核；
@@ -2433,7 +2440,7 @@ pub(crate) fn run_wb_aggregate_inner(
                         if let AggregateSink::Sse { tx, proto, chat_id } = sink {
                             if !fallback.is_empty() && !tx.is_closed() {
                                 if super::cross_pool::continue_stream_on_next_pool(
-                                    &state.state, state.pool_label(), &fallback, &body_vec, proto,
+                                    &state.state, state.pool_label(), &fallback, request, proto,
                                     &key_id, &chat_id, &tx, guard, encoded, start_ts,
                                 ) {
                                     return Ok(AggregateOutcome::SseSent);
@@ -2689,6 +2696,14 @@ pub(crate) fn run_wb_aggregate_inner(
                                     duration_ms, Some(ttfb_ms), &key_name,
                                     &state.route_pool().name_of(win_uid), Some(&msg),
                                 );
+                                if kind == ErrKind::None {
+                                    if let AggregateSink::Sse { tx, proto, .. } = &sink {
+                                        state.record_usage_bucket(state.usage_bucket(), model, win_uid,
+                                            key_id, false, stream, duration_ms, 0, 0);
+                                        send_stream_error_wb(tx, *proto, code, &msg);
+                                        return Ok(AggregateOutcome::SseSent);
+                                    }
+                                }
                                 // 流内错误且未产出内容 → 换号重试
                                 break;
                             }
@@ -2853,7 +2868,8 @@ pub async fn wb_aggregate_chat(
         .spawn_blocking(move || {
             let view = WbView::new(state, buddy_ai);
             run_wb_aggregate_inner(
-                &view, &body_vec, &model, &key_id, stream, start_ts, guard, &encoded_inner,
+                &view, &super::cross_pool::StreamBody::new(body_vec, &model, None),
+                &model, &key_id, stream, start_ts, guard, &encoded_inner,
                 Vec::new(), // S3：聚合路径无 fallback 链（现状）；S5 伪流式入口传入
                 AggregateSink::Json,
             )
