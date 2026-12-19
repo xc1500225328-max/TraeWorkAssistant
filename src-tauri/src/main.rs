@@ -454,6 +454,7 @@ fn main() {
             commands::misc::read_text_file,
             // issue #46：前端「最小化到托盘」走此命令，hide 前记录最大化状态
             commands::misc::minimize_to_tray,
+            commands::misc::runtime_maintenance_info,
             commands::api_server::api_server_start,
             commands::api_server::api_server_stop,
             commands::api_server::api_server_status,

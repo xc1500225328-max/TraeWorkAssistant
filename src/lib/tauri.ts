@@ -67,6 +67,7 @@ import type {
   OAuthLoginDoneEvent,
   ApiLogRecentResult,
   UpdateAutoTickResult,
+  RuntimeMaintenanceInfo,
   PoolStatus,
   ProfileInfo,
   ProxyLogListResult,
@@ -1402,6 +1403,9 @@ export const api = {
     // F-86：无人值守更新编排单轮 tick（check → 空闲判定 → download → install 自动重启；
     // 设置 auto_update_silent 默认关，前端每 2h 调一次）
     autoTick: () => invoke<UpdateAutoTickResult>('update_auto_tick'),
+  },
+  maintenance: {
+    info: () => invoke<RuntimeMaintenanceInfo>('runtime_maintenance_info'),
   },
 };
 

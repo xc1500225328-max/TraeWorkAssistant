@@ -108,6 +108,24 @@ fn updates_disabled() -> bool {
     disable_update_flag(std::env::var("AIWORK_DISABLE_UPDATE").ok().as_deref())
 }
 
+/// 供诊断命令（commands::misc::runtime_maintenance_info）读取当前更新源与禁用状态，
+/// 与更新检查共用同一套环境变量解析与校验逻辑。
+pub(crate) fn update_policy_summary() -> (Option<String>, Option<String>, bool) {
+    let disabled = updates_disabled();
+    match std::env::var("AIWORK_UPDATE_REPO") {
+        Ok(value) => match parse_update_repo(Some(&value)) {
+            Ok(repo) => (Some(repo.to_string()), None, disabled),
+            Err(err) => (None, Some(err), disabled),
+        },
+        Err(std::env::VarError::NotPresent) => (Some(DEFAULT_UPDATE_REPO.to_string()), None, disabled),
+        Err(std::env::VarError::NotUnicode(_)) => (
+            None,
+            Some("AIWORK_UPDATE_REPO 包含无效字符，已阻止更新".into()),
+            disabled,
+        ),
+    }
+}
+
 #[cfg(any(debug_assertions, test))]
 fn dev_auto_update_allowed(value: Option<&str>) -> bool {
     value == Some("1")

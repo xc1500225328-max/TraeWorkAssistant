@@ -57,6 +57,31 @@ pub fn minimize_to_tray(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// 运行态自维护诊断信息（供标题栏 DEV 隔离标识与关于页环境卡片展示）
+#[derive(Serialize, Clone)]
+pub struct RuntimeMaintenanceInfo {
+    pub is_dev: bool,
+    pub is_isolated_data_dir: bool,
+    pub data_dir: String,
+    pub update_repo: Option<String>,
+    pub update_repo_error: Option<String>,
+    pub updates_disabled: bool,
+}
+
+#[tauri::command]
+pub fn runtime_maintenance_info(state: State<AppState>) -> RuntimeMaintenanceInfo {
+    let (update_repo, update_repo_error, updates_disabled) =
+        crate::commands::updater::update_policy_summary();
+    RuntimeMaintenanceInfo {
+        is_dev: cfg!(debug_assertions),
+        is_isolated_data_dir: crate::state::is_isolated_data_dir(),
+        data_dir: state.data_dir.display().to_string(),
+        update_repo,
+        update_repo_error,
+        updates_disabled,
+    }
+}
+
 // ---------------- 代理请求日志 ----------------
 
 #[derive(Serialize, Clone)]

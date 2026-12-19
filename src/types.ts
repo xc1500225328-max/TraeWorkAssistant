@@ -726,6 +726,16 @@ export interface UpdateAutoTickResult {
   detail: string;
 }
 
+/** 运行态自维护诊断信息（隔离目录 / DEV 标识 / 更新源策略） */
+export interface RuntimeMaintenanceInfo {
+  is_dev: boolean;
+  is_isolated_data_dir: boolean;
+  data_dir: string;
+  update_repo: string | null;
+  update_repo_error: string | null;
+  updates_disabled: boolean;
+}
+
 /** 网关外的设备代理日志（与 api_logger 无关） */
 export interface ProxyLogEntry {
   id: string;

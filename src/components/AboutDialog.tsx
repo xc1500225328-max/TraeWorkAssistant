@@ -12,7 +12,12 @@ import {
 } from 'lucide-react';
 import { Modal } from './ui';
 import { api } from '../lib/tauri';
-import type { UpdateCheckResult, UpdateDownloadProgress, UpdateDownloaded } from '../types';
+import type {
+  RuntimeMaintenanceInfo,
+  UpdateCheckResult,
+  UpdateDownloadProgress,
+  UpdateDownloaded,
+} from '../types';
 import {
   APP_NAME,
   APP_TAGLINE,
@@ -50,6 +55,7 @@ export default function AboutDialog({ open, onClose }: { open: boolean; onClose:
   const [upd, setUpd] = useState<UpdateState>({ k: 'idle' });
   // 版本号运行时读取（Tauri getVersion() ← Cargo.toml 单一来源），不再前端硬编码
   const [appVersion, setAppVersion] = useState('');
+  const [runtimeInfo, setRuntimeInfo] = useState<RuntimeMaintenanceInfo | null>(null);
 
   useEffect(() => {
     getVersion()
@@ -66,6 +72,12 @@ export default function AboutDialog({ open, onClose }: { open: boolean; onClose:
     let un1: (() => void) | undefined;
     let un2: (() => void) | undefined;
     let alive = true;
+    void api.maintenance
+      .info()
+      .then((info) => {
+        if (alive) setRuntimeInfo(info);
+      })
+      .catch(() => {});
     void (async () => {
       const u1 = await api.updater.onDownloadProgress((p: UpdateDownloadProgress) => {
         setUpd((s) =>
@@ -166,9 +178,13 @@ export default function AboutDialog({ open, onClose }: { open: boolean; onClose:
               {/* 检查更新：分析 GitHub Releases，发现新版本后两步确认（下载 → 安装） */}
               <button
                 onClick={() => void checkUpdate()}
-                disabled={busy}
+                disabled={busy || Boolean(runtimeInfo?.updates_disabled)}
                 className="inline-flex items-center gap-1 rounded-md border border-sky-200 bg-sky-50 px-2 py-0.5 text-[11px] font-semibold text-sky-600 transition hover:bg-sky-100 disabled:cursor-not-allowed disabled:opacity-60 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-400 dark:hover:bg-sky-500/20"
-                title="检查更新（发现新版本后确认下载与安装）"
+                title={
+                  runtimeInfo?.updates_disabled
+                    ? '已通过 AIWORK_DISABLE_UPDATE 禁用更新检查'
+                    : '检查更新（发现新版本后确认下载与安装）'
+                }
               >
                 {upd.k === 'checking' || upd.k === 'downloading' || upd.k === 'installing' ? (
                   <Loader2 size={12} className="animate-spin" />
@@ -259,6 +275,50 @@ export default function AboutDialog({ open, onClose }: { open: boolean; onClose:
             )}
           </div>
         </div>
+
+        {/* 运行环境与自维护状态 */}
+        {runtimeInfo && (
+          <div className="rounded-lg border border-slate-200/80 bg-slate-50/80 px-3 py-2 text-xs dark:border-zinc-800 dark:bg-zinc-900/60">
+            <div className="mb-1 flex items-center justify-between">
+              <span className="font-semibold text-slate-600 dark:text-zinc-300">运行环境</span>
+              <span
+                className={
+                  runtimeInfo.is_dev || runtimeInfo.is_isolated_data_dir
+                    ? 'rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700 dark:bg-amber-500/20 dark:text-amber-300'
+                    : 'rounded bg-slate-200/70 px-1.5 py-0.5 text-[10px] font-medium text-slate-500 dark:bg-zinc-800 dark:text-zinc-400'
+                }
+              >
+                {runtimeInfo.is_dev
+                  ? '开发隔离模式'
+                  : runtimeInfo.is_isolated_data_dir
+                    ? '自定义目录模式'
+                    : '标准模式'}
+              </span>
+            </div>
+            <div className="space-y-1 text-[11px] text-slate-500 dark:text-zinc-400">
+              <div className="break-all">
+                <span className="text-slate-400 dark:text-zinc-500">数据目录：</span>
+                <code className="font-mono text-slate-700 dark:text-zinc-200">{runtimeInfo.data_dir}</code>
+              </div>
+              <div className="break-all">
+                <span className="text-slate-400 dark:text-zinc-500">更新源：</span>
+                {runtimeInfo.updates_disabled ? (
+                  <span className="font-medium text-amber-600 dark:text-amber-400">
+                    已禁用（AIWORK_DISABLE_UPDATE）
+                  </span>
+                ) : runtimeInfo.update_repo_error ? (
+                  <span className="font-medium text-rose-600 dark:text-rose-400">
+                    {runtimeInfo.update_repo_error}
+                  </span>
+                ) : (
+                  <code className="font-mono text-slate-700 dark:text-zinc-200">
+                    {runtimeInfo.update_repo}
+                  </code>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* 概述 */}
         <div>

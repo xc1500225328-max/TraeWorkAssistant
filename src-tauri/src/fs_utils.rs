@@ -1,7 +1,7 @@
 //! 文件读写工具：原子替换 + 容错加载 + 时间辅助。
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// 读取 JSON，文件不存在或解析失败返回默认值。
 /// P1（审查）：解析前剥 UTF-8 BOM（Windows 记事本编辑过的配置带 EF BB BF 前缀，

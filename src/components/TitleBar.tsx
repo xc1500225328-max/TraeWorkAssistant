@@ -3,6 +3,8 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { invoke } from '@tauri-apps/api/core';
 import { Copy, Minus, Square, X } from 'lucide-react';
 import { useAppStore } from '../store';
+import { api } from '../lib/tauri';
+import type { RuntimeMaintenanceInfo } from '../types';
 import { Modal } from './ui';
 import { APP_NAME } from '../lib/about';
 
@@ -38,7 +40,23 @@ export function BrandMark({ size = 24, iconSize = 14 }: { size?: number; iconSiz
 export default function TitleBar() {
   const [showCloseConfirm, setShowCloseConfirm] = useState(false);
   const [maximized, setMaximized] = useState(false);
+  const [runtimeInfo, setRuntimeInfo] = useState<RuntimeMaintenanceInfo | null>(null);
   const proxyRunning = useAppStore((s) => s.proxy.running);
+
+  useEffect(() => {
+    let alive = true;
+    void api.maintenance
+      .info()
+      .then((info) => {
+        if (alive) setRuntimeInfo(info);
+      })
+      .catch(() => {
+        /* 忽略早期预览/非 Tauri 环境读取失败 */
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   // issue #46：跟踪窗口真实最大化状态——toggleMaximize 在无边框窗口 hide/show 后
   // 可能与内部状态失同步（视觉已还原但 isMaximized() 仍为 true，点最大化无反应），
@@ -72,6 +90,14 @@ export default function TitleBar() {
           <span className="text-sm font-semibold text-slate-700 dark:text-zinc-200">
             {APP_NAME}
           </span>
+          {(runtimeInfo?.is_dev || runtimeInfo?.is_isolated_data_dir) && (
+            <span
+              className="rounded-md border border-amber-300/80 bg-amber-50 px-1.5 py-0.5 text-[10px] font-semibold tracking-wide text-amber-700 dark:border-amber-500/40 dark:bg-amber-500/15 dark:text-amber-300"
+              title={`隔离数据目录：${runtimeInfo.data_dir}`}
+            >
+              {runtimeInfo.is_dev ? 'DEV 隔离' : '隔离目录'}
+            </span>
+          )}
         </div>
         <div className="flex items-center">
           {/* onMouseDown 阻止冒泡：否则事件冒泡到外层 data-tauri-drag-region，Tauri 会启动窗口拖拽而吞掉 click，导致最小/最大化/关闭无响应 */}
