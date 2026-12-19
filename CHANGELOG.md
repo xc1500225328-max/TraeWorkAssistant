@@ -6,7 +6,7 @@
 
 ---
 
-## [Unreleased] · 新增 MiniMax Code 与商汤小浣熊（XiaoRaccoon）两个完整一等平台
+## [3.11.0] · 2026-12-19 · 新增 MiniMax Code 与商汤小浣熊（XiaoRaccoon）两个完整一等平台
 
 ### 新功能
 
@@ -22,6 +22,14 @@
   - 支持四池余额与 `income` 流水逐笔到期阶梯展开、模型目录同步，以及合规只读每日积分状态检查（不触碰/绕过阿里云滑块，提供一键打开官网手动领取入口）。
   - 接入统一网关一等池 `TargetPool::Raccoon`：自动归一 `developer` 角色、携带完整 `x-client-*` 设备头、`ModelEchoCheckReader` 拦截静默模型回落，全量覆盖三协议与跨池移交。
 - **调度中心与日志筛选扩展**：统一模型目录、调度策略中心节点链（`DispatchNode`）、接口配置徽章、网关帮助与请求日志筛选均补齐 `MiniMax` 与 `小浣熊` 池支持。
+
+### 修复加强
+
+- **多源同禁用早退判定一致化**：修正 `dispatch.rs` 中 Qoder / CodeArts / MiniMax / Raccoon / Trae 仅单源禁用早退判定，避免同一模型同时出现在多个已禁用池时落入无健康账号报错。
+
+### 验证
+
+- `cargo test`（1,614 通过 / 0 失败 / 22 忽略）、`tsc` 零错误、`vitest` 104 全过、`cargo check` 零警告。
 
 ---
 
