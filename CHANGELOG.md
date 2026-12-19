@@ -6,6 +6,26 @@
 
 ---
 
+## [3.10.0] · 2026-12-19 · `/v1/responses` 全六池统一调度 + F-81 二期全池跨池回退 + 自维护开发隔离与发布闭环
+
+### 新功能
+
+- **`/v1/responses` 全六池统一调度（F-41 扩展）**：Codex Responses API 解除原先仅限 WB 上游的限制，全面打通 **Buddy / BuddyAi / Trae SOLO / Qoder CN / CodeArts / Custom** 六池统一调度，并开放全部五个一等池的执行期单向跨池回退；完整保留 WB `web_search` 代执行、工具别名还原、`encoded` namespace 还原与断流 `response.failed` 终帧（无 `[DONE]`）。
+- **执行期跨池回退二期（F-81）**：抽离 Trae 流式核心 `run_trae_stream` 并引入零拷贝 `StreamBody` 共享未污染原文，补通 `WB / Qoder / CodeArts → Trae` 及剩余候选链单向接力，避免 effort/Max Mode 跨池污染。
+- **开发版数据目录隔离与运行态诊断**：支持 `AIWORK_DATA_DIR`（兼容 `AIWORKDATA_DIR`）自定义数据根目录；开发构建（`debug_assertions`）默认自动隔离到 `%APPDATA%\AIWorkAssistant-dev`，跳过旧版目录与 Windows 计划任务迁移，并在窗口标题/托盘/标题栏显示 `[DEV 隔离]` 标识，关于页新增运行环境诊断卡片。
+- **自维护更新源护栏与自动化发版流水线**：默认更新源切换至自维护 Fork（`xc1500225328-max/TraeWorkAssistant`），支持 `AIWORK_UPDATE_REPO`（非法 fail-closed）、`AIWORK_DISABLE_UPDATE` 与 dev 默认禁静默更新；补齐 `my-main` CI 检查、`v*` 标签自动发布 Release 与 `scripts/sync_upstream.mjs` 上游同步助手。
+
+### 修复加强
+
+- **更新器 ETag 跨源隔离与 304 处理**：`API_ETAG_CACHE` 按仓库 API URL 隔离防切源串用，修正 `ureq 2.x` 304 响应分支处理。
+- **并行测试冷却窗口防抖**：`dispatch::tests::responses_custom_first_or_locked_and_key_preference` 改用 3 次注记（40s 窗口），避免全量并行测试 IO 尖峰触发偶发假失败。
+
+### 验证
+
+- `cargo test`（1,592 通过 / 0 失败 / 22 忽略）、`tsc` 零错误、`vitest` 104 全过、`cargo check` 零警告。
+
+---
+
 ## [3.9.12] · 2026-12-16 · 各池保留积分独立设置 + Trae 签到后积分快照回写 + PlanLimit 冷却时长修正
 
 ### 新功能
