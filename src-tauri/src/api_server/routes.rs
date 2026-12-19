@@ -306,13 +306,6 @@ pub(crate) fn dispatch_error_response(
     // 单次 match：错误 → (状态码, 池标识, 消息, OpenAI 侧错误码, Anthropic 侧错误码)
     let (status, pool_str, msg, oa_code, anthro_code): (StatusCode, &str, String, &'static str, &'static str) =
         match err {
-            DispatchError::UnsupportedResponses => (
-                StatusCode::BAD_REQUEST,
-                "-",
-                format!("模型 {model} 的候选池不支持 /v1/responses，请选择 Buddy、BuddyAi 或 Trae 可用的模型和调度链"),
-                "model_not_found",
-                "invalid_request_error",
-            ),
             DispatchError::WbDisabled => (
                 StatusCode::BAD_REQUEST,
                 "buddy",
@@ -1276,7 +1269,6 @@ pub async fn chat_completions(
     if let Some(resp) = whitelist_check(&state, &model, Protocol::OpenAi) {
         return resp;
     }
-    let state_clone = state.clone();
     let start_ts = std::time::Instant::now();
     let key_str = key_id.map(|Extension(k)| k.0).unwrap_or_else(|| "anonymous".to_string());
 
@@ -1289,65 +1281,16 @@ pub async fn chat_completions(
             &state, e, Protocol::OpenAi, &model, stream, &key_str,
             start_ts.elapsed().as_millis() as u64,
         ),
-        Ok(r) if stream && r.pool != TargetPool::Custom => dispatch_stream(
-            state_clone, StreamBody::new(body_vec, &model, peek.get("reasoning_effort").and_then(Value::as_str).map(str::to_owned)),
-            r, start_ts, Protocol::OpenAi, key_str, guard, HashSet::new(),
-        ),
-        Ok(r) => match r.pool {
-            // buddy-ai（阶段 2）：与 Buddy 档共用执行内核，视图按池分流
-            TargetPool::Buddy | TargetPool::BuddyAi => {
-                // T5.3 默认深度思考：客户端未带 reasoning_effort 时注入 high
-                let explicit = peek.get("reasoning_effort").and_then(|v| v.as_str()).is_some();
-                let hint = effective_effort_hint(&state, r.effort_hint, explicit);
-                let body_vec = apply_effort_hint(body_vec, hint);
-                let buddy_ai = r.pool == TargetPool::BuddyAi;
-                return wb_route::wb_aggregate_chat(state_clone, buddy_ai, body_vec, r.model, stream, start_ts, Protocol::OpenAi, key_str, guard, std::collections::HashSet::new()).await;
-            }
-            TargetPool::Qoder => {
-                // Qoder 上游（p3-3）：请求体由执行路径按目录条目构造（agent 信封），
-                // 无 effort/后缀预处理（思考档位由 resolve_thinking 按条目解析）
-                return super::qoder_route::qoder_aggregate_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::OpenAi, key_str, guard).await;
-            }
-            TargetPool::CodeArts => {
-                // CodeArts 上游（阶段2）：AK/SK 签名推理，OpenAI 兼容 SSE
-                return super::codearts_route::codearts_aggregate_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::OpenAi, key_str, guard).await;
-            }
-            TargetPool::Trae => {
-                // issue #31 T3.2/T3.3：Trae 池 effort 通道（默认思考两池对齐）——
-                // 显式 reasoning_effort / 路由级提示 / 默认思考 → wire 档位注入
-                let explicit = peek
-                    .get("reasoning_effort")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string);
-                let wire = trae_effort_wire(&state, r.effort_hint, explicit, &r.model);
-                let ctx_max = super::context_window::trae_wants_max(&state.data_dir, &r.model);
-                let body_vec = inject_trae_outbound(
-                    &state.data_dir, body_vec, wire, r.max_mode_hint, ctx_max, &model, &r.model,
-                );
-                aggregate_chat(
-                    state_clone, StreamBody::new(body_vec, &r.model, None), r.model, stream,
-                    start_ts, Protocol::OpenAi, key_str, guard, HashSet::new(),
-                ).await
-            }
-            TargetPool::Custom => {
-                // 自定义上游组执行（P2）：同名多条 = 上游组，组内加权轮询+轮换；
-                // 条目可能热更新，执行时重读全量 enabled 组，缺失（已被删）按 404 报错
-                let group = super::custom_models::find_enabled_all(&state.data_dir, &model);
-                if group.is_empty() {
-                    openai_error(StatusCode::NOT_FOUND, "model_not_found", &format!("自定义模型 {} 已被删除", model))
-                } else if stream {
-                    custom_route::custom_stream_chat(state_clone, body_vec, r.model, group, start_ts, Protocol::OpenAi, key_str, guard)
-                } else {
-                    custom_route::custom_aggregate_chat(state_clone, body_vec, r.model, group, stream, start_ts, Protocol::OpenAi, key_str, guard).await
-                }
-            }
-        },
+        Ok(route) => dispatch_chat(
+            state, body_vec, &model, peek.get("reasoning_effort").and_then(Value::as_str).map(str::to_owned),
+            route, stream, start_ts, Protocol::OpenAi, key_str, guard, HashSet::new(),
+        ).await,
     }
 }
 
 /// Codex Responses API 端点（T4.1/F-40）：POST /v1/responses
 ///
-/// 请求投影为 OpenAI 内部格式后统一调度到 Buddy、BuddyAi 或 Trae。
+/// 请求投影为 OpenAI 内部格式后，与其他协议共用选池和执行路径。
 pub async fn responses_api(
     State(state): State<Arc<ApiSharedState>>,
     key_id: Option<Extension<KeyId>>,
@@ -1414,7 +1357,7 @@ pub async fn responses_api(
             .and_then(Value::as_bool)
             .unwrap_or(false);
     let proto = Protocol::Responses;
-    let route = match dispatch::resolve_responses_target(
+    let route = match dispatch::resolve_target(
         &state, &model, &chat_body, Some(&key_str), model_lock,
     ) {
         Ok(route) => route,
@@ -1439,25 +1382,9 @@ pub async fn responses_api(
     chat_body["stream"] = json!(stream);
     let explicit = chat_body.get("reasoning_effort").and_then(Value::as_str).map(str::to_owned);
     let body_vec = serde_json::to_vec(&chat_body).unwrap_or_default();
-    if stream {
-        return dispatch_stream(
-            state, StreamBody::new(body_vec, &model, explicit), route,
-            start_ts, proto, key_str, guard, encoded_tools,
-        );
-    }
-    if route.pool == TargetPool::Trae {
-        let (cand, _) = route.into_candidates();
-        let request = StreamBody::new(body_vec, &model, explicit).for_pool(&state, &cand);
-        aggregate_chat(
-            state, request, cand.model, stream, start_ts, proto, key_str, guard, encoded_tools,
-        ).await
-    } else {
-        let hint = effective_effort_hint(&state, route.effort_hint, explicit.is_some());
-        wb_route::wb_aggregate_chat(
-            state, buddy_ai, apply_effort_hint(body_vec, hint), route.model, stream,
-            start_ts, proto, key_str, guard, encoded_tools,
-        ).await
-    }
+    dispatch_chat(
+        state, body_vec, &model, explicit, route, stream, start_ts, proto, key_str, guard, encoded_tools,
+    ).await
 }
 
 // ==================== issue #54 Claude Code 分类器模型兜底 ====================
@@ -1634,7 +1561,6 @@ pub async fn messages(
     }
 
     let body_vec = super::payload::anthropic_to_openai(&body);
-    let state_clone = state.clone();
     let start_ts = std::time::Instant::now();
     let key_str = key_id.map(|Extension(k)| k.0).unwrap_or_else(|| "anonymous".to_string());
 
@@ -1646,53 +1572,10 @@ pub async fn messages(
             &state, e, Protocol::Anthropic, &model, stream, &key_str,
             start_ts.elapsed().as_millis() as u64,
         ),
-        Ok(r) if stream && r.pool != TargetPool::Custom => dispatch_stream(
-            state_clone, StreamBody::new(body_vec, &model, anthropic_effort(&peek)),
-            r, start_ts, Protocol::Anthropic, key_str, guard, HashSet::new(),
-        ),
-        Ok(r) => match r.pool {
-            // buddy-ai（阶段 2）：与 Buddy 档共用执行内核，视图按池分流
-            TargetPool::Buddy | TargetPool::BuddyAi => {
-                // T5.3 默认深度思考：Anthropic 侧 thinking 参数视为显式请求
-                let explicit = peek.get("thinking").map_or(false, |t| !t.is_null());
-                let hint = effective_effort_hint(&state, r.effort_hint, explicit);
-                let body_vec = apply_effort_hint(body_vec, hint);
-                let buddy_ai = r.pool == TargetPool::BuddyAi;
-                return wb_route::wb_aggregate_chat(state_clone, buddy_ai, body_vec, r.model, stream, start_ts, Protocol::Anthropic, key_str, guard, std::collections::HashSet::new()).await;
-            }
-            TargetPool::Qoder => {
-                // Qoder 上游（p3-3）：Anthropic 入参已在端点层投影为 OpenAI 内部格式
-                return super::qoder_route::qoder_aggregate_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::Anthropic, key_str, guard).await;
-            }
-            TargetPool::CodeArts => {
-                return super::codearts_route::codearts_aggregate_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::Anthropic, key_str, guard).await;
-            }
-            TargetPool::Trae => {
-                // issue #31 T3.2/T3.3：Anthropic thinking 参数视为显式请求
-                //（enabled → high 档；disabled → 空串短路默认思考与路由提示）
-                let explicit = anthropic_effort(&peek);
-                let wire = trae_effort_wire(&state, r.effort_hint, explicit, &r.model);
-                let ctx_max = super::context_window::trae_wants_max(&state.data_dir, &r.model);
-                let body_vec = inject_trae_outbound(
-                    &state.data_dir, body_vec, wire, r.max_mode_hint, ctx_max, &model, &r.model,
-                );
-                aggregate_chat(
-                    state_clone, StreamBody::new(body_vec, &r.model, None), r.model, stream,
-                    start_ts, Protocol::Anthropic, key_str, guard, HashSet::new(),
-                ).await
-            }
-            TargetPool::Custom => {
-                // 自定义上游组执行（P2）：同名多条 = 上游组（注释同 /v1/chat/completions 分支）
-                let group = super::custom_models::find_enabled_all(&state.data_dir, &model);
-                if group.is_empty() {
-                    anthropic_error(StatusCode::NOT_FOUND, "model_not_found", &format!("自定义模型 {} 已被删除", model))
-                } else if stream {
-                    custom_route::custom_stream_chat(state_clone, body_vec, r.model, group, start_ts, Protocol::Anthropic, key_str, guard)
-                } else {
-                    custom_route::custom_aggregate_chat(state_clone, body_vec, r.model, group, stream, start_ts, Protocol::Anthropic, key_str, guard).await
-                }
-            }
-        },
+        Ok(route) => dispatch_chat(
+            state, body_vec, &model, anthropic_effort(&peek),
+            route, stream, start_ts, Protocol::Anthropic, key_str, guard, HashSet::new(),
+        ).await,
     }
 }
 
@@ -1779,7 +1662,6 @@ pub async fn completions(
     });
     let body_vec = internal.to_string().into_bytes();
 
-    let state_clone = state.clone();
     let start_ts = std::time::Instant::now();
     let key_str = key_id.map(|Extension(k)| k.0).unwrap_or_else(|| "anonymous".to_string());
 
@@ -1790,50 +1672,10 @@ pub async fn completions(
             &state, e, Protocol::OpenAiText, &model, stream, &key_str,
             start_ts.elapsed().as_millis() as u64,
         ),
-        Ok(r) if stream && r.pool != TargetPool::Custom => dispatch_stream(
-            state_clone, StreamBody::new(body_vec, &model, None),
-            r, start_ts, Protocol::OpenAiText, key_str, guard, HashSet::new(),
-        ),
-        Ok(r) => match r.pool {
-            // buddy-ai（阶段 2）：与 Buddy 档共用执行内核，视图按池分流
-            TargetPool::Buddy | TargetPool::BuddyAi => {
-                // T5.3 默认深度思考（text completions 无 effort 字段 → 默认思考直接生效）
-                let hint = effective_effort_hint(&state, r.effort_hint, false);
-                let body_vec = apply_effort_hint(body_vec, hint);
-                let buddy_ai = r.pool == TargetPool::BuddyAi;
-                return wb_route::wb_aggregate_chat(state_clone, buddy_ai, body_vec, r.model, stream, start_ts, Protocol::OpenAiText, key_str, guard, std::collections::HashSet::new()).await;
-            }
-            TargetPool::Qoder => {
-                // Qoder 上游（p3-3）：text completions 入参已在端点层投影为内部格式
-                return super::qoder_route::qoder_aggregate_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::OpenAiText, key_str, guard).await;
-            }
-            TargetPool::CodeArts => {
-                return super::codearts_route::codearts_aggregate_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::OpenAiText, key_str, guard).await;
-            }
-            TargetPool::Trae => {
-                // issue #31 T3.2/T3.3：text completions 无 effort 字段 → 仅默认思考生效
-                let wire = trae_effort_wire(&state, r.effort_hint, None, &r.model);
-                let ctx_max = super::context_window::trae_wants_max(&state.data_dir, &r.model);
-                let body_vec = inject_trae_outbound(
-                    &state.data_dir, body_vec, wire, r.max_mode_hint, ctx_max, &model, &r.model,
-                );
-                aggregate_chat(
-                    state_clone, StreamBody::new(body_vec, &r.model, None), r.model, stream,
-                    start_ts, Protocol::OpenAiText, key_str, guard, HashSet::new(),
-                ).await
-            }
-            TargetPool::Custom => {
-                // 自定义上游组执行（P2）：同名多条 = 上游组（注释同 /v1/chat/completions 分支）
-                let group = super::custom_models::find_enabled_all(&state.data_dir, &model);
-                if group.is_empty() {
-                    openai_error(StatusCode::NOT_FOUND, "model_not_found", &format!("自定义模型 {} 已被删除", model))
-                } else if stream {
-                    custom_route::custom_stream_chat(state_clone, body_vec, r.model, group, start_ts, Protocol::OpenAiText, key_str, guard)
-                } else {
-                    custom_route::custom_aggregate_chat(state_clone, body_vec, r.model, group, stream, start_ts, Protocol::OpenAiText, key_str, guard).await
-                }
-            }
-        },
+        Ok(route) => dispatch_chat(
+            state, body_vec, &model, None,
+            route, stream, start_ts, Protocol::OpenAiText, key_str, guard, HashSet::new(),
+        ).await,
     }
 }
 
@@ -2016,6 +1858,91 @@ pub(super) fn prepare_trae_body(
     )
 }
 
+/// 各入口完成协议转换后共用执行路径。encoded 仅包含本次请求展平的工具名。
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_chat(
+    state: Arc<ApiSharedState>,
+    body: Vec<u8>,
+    requested_model: &str,
+    explicit: Option<String>,
+    route: dispatch::Resolved,
+    stream: bool,
+    start_ts: std::time::Instant,
+    proto: Protocol,
+    key_id: String,
+    guard: InflightGuard,
+    encoded: HashSet<String>,
+) -> Response {
+    if stream && route.pool != TargetPool::Custom {
+        return dispatch_stream(
+            state, StreamBody::new(body, requested_model, explicit), route,
+            start_ts, proto, key_id, guard, encoded,
+        );
+    }
+    match route.pool {
+        TargetPool::Buddy | TargetPool::BuddyAi => {
+            let hint = effective_effort_hint(&state, route.effort_hint, explicit.is_some());
+            wb_route::wb_aggregate_chat(
+                state, route.pool == TargetPool::BuddyAi, apply_effort_hint(body, hint),
+                route.model, stream, start_ts, proto, key_id, guard, encoded,
+            ).await
+        }
+        TargetPool::Trae => {
+            let (cand, _) = route.into_candidates();
+            let request = StreamBody::new(body, requested_model, explicit).for_pool(&state, &cand);
+            aggregate_chat(
+                state, request, cand.model, stream, start_ts, proto, key_id, guard, encoded,
+            ).await
+        }
+        TargetPool::Qoder => super::qoder_route::qoder_aggregate_chat(
+            state, body, route.model, stream, start_ts, proto, key_id, guard, encoded,
+        ).await,
+        TargetPool::CodeArts => super::codearts_route::codearts_aggregate_chat(
+            state, body, route.model, stream, start_ts, proto, key_id, guard, encoded,
+        ).await,
+        TargetPool::Custom => {
+            // 调度已剥离 custom/ 锁池前缀。执行时重读启用组，组内自行轮换。
+            let group = super::custom_models::find_enabled_all(&state.data_dir, &route.model);
+            if group.is_empty() {
+                let msg = format!("自定义模型 {} 已被删除", route.model);
+                return match proto {
+                    Protocol::Anthropic => anthropic_error(StatusCode::NOT_FOUND, "model_not_found", &msg),
+                    _ => openai_error(StatusCode::NOT_FOUND, "model_not_found", &msg),
+                };
+            }
+            if stream {
+                custom_route::custom_stream_chat(
+                    state, body, route.model, group, start_ts, proto, key_id, guard, encoded,
+                )
+            } else {
+                custom_route::custom_aggregate_chat(
+                    state, body, route.model, group, stream, start_ts, proto, key_id, guard, encoded,
+                ).await
+            }
+        }
+    }
+}
+
+/// Qoder、CodeArts、Custom 的聚合结果均为 chat completion。
+/// Qoder 工具别名已在 aggregate 中还原，此处只按请求侧登记表拆分 namespace。
+pub(super) fn project_completion(
+    proto: Protocol,
+    resp: Value,
+    model: &str,
+    encoded: &HashSet<String>,
+) -> Value {
+    match proto {
+        Protocol::Anthropic => super::wb_sse::completion_to_anthropic(
+            &resp, &format!("msg_{}", now_ts()), model, None,
+        ),
+        Protocol::OpenAiText => super::wb_sse::completion_to_text(&resp, model),
+        Protocol::Responses => super::wb_responses::completion_to_responses(
+            &resp, &format!("resp_{}", now_ts()), model, encoded,
+        ),
+        Protocol::OpenAi => resp,
+    }
+}
+
 /// 各协议共用首池流式分派。首池与后续候选从同一份未注入的请求派生。
 #[allow(clippy::too_many_arguments)]
 fn dispatch_stream(
@@ -2054,7 +1981,7 @@ fn dispatch_stream(
         TargetPool::CodeArts => super::codearts_route::codearts_stream_chat(
             state, body, cand.model, start_ts, proto, key_id, guard, encoded, fallback,
         ),
-        TargetPool::Custom => unreachable!("Custom 在协议入口按上游组分派"),
+        TargetPool::Custom => unreachable!("Custom 在 dispatch_chat 按上游组分派"),
     }
 }
 
@@ -4146,12 +4073,12 @@ mod tests {
     // ==================== issue #239 批次审查：responses 降级候选 Intl 收录过滤 ====================
 
     /// 与 dispatch t38/t38a 同口径的 /v1/responses 路径回归锁定：国际档开启 +
-    /// 双收录模型（glm-5.3 ∈ CN∩Intl，内置目录回退）时，resolve_responses_target 的
+    /// 双收录模型（glm-5.3 ∈ CN∩Intl，内置目录回退）时，统一调度的
     /// 降级候选须限 CN∩Intl 交集——wb 关 + intl 开时该请求整发 buddy-ai 池，
     /// 仅 CN 收录的 hy4-preview 发往国际上游模型不存在。model_lock=true 时
     /// 跳过降级刚性透传（fb2e0042 逃生口）
     #[test]
-    fn resolve_responses_target_bg_downgrade_intl_filter_and_model_lock() {
+    fn responses_bg_downgrade_intl_filter_and_model_lock() {
         let f = wl_fixture("t239wb");
         f.state
             .wb_bg_downgrade
@@ -4169,15 +4096,16 @@ mod tests {
             }],
             &["b1".into()],
         );
-        let bg = serde_json::json!({"model": "glm-5.3", "max_tokens": 16,
-               "messages": [{"role": "user", "content": "生成标题"}]});
-        let r = dispatch::resolve_responses_target(&f.state, "glm-5.3", &bg, None, false).expect("CN 目录命中");
+        let bg = super::super::wb_responses::responses_to_chat(&json!({
+            "model": "glm-5.3", "max_output_tokens": 16, "input": "生成标题"
+        })).unwrap();
+        let r = dispatch::resolve_target(&f.state, "glm-5.3", &bg, None, false).expect("CN 目录命中");
         assert_eq!(
             r.model, "hy3",
             "国际档开启 + 双收录 → 降级候选限 CN∩Intl 交集（hy4-preview 仅 CN 收录被排除）"
         );
         // 模型锁逃生口：true → 跳过降级，指定模型刚性透传
-        let r = dispatch::resolve_responses_target(&f.state, "glm-5.3", &bg, None, true).expect("CN 目录命中");
+        let r = dispatch::resolve_target(&f.state, "glm-5.3", &bg, None, true).expect("CN 目录命中");
         assert_eq!(r.model, "glm-5.3", "model_lock → 跳过后台任务降级");
     }
 

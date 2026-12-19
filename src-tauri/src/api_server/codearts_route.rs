@@ -1475,17 +1475,15 @@ pub(super) fn run_codearts_stream(
                 settle_codearts_hedge(state, &mut win, &picked.uid, guard);
             guard = guard2;
             let read_slot = win.read_slot.clone();
-            // 竞速胜者行源是 Box<dyn Iterator>，桥接为 InterruptibleLines
-            // 供 stream_forward_ex 消费（读错误经 read_slot 单独合并）
+            // 桥接后行源只暴露 EOF，收尾前读取胜者错误槽。
             let lines = wb_upstream::InterruptibleLines::from_iterator(win.lines);
-            let (error_info, sent_any, failed_inline, up_usage) = wb_sse::stream_forward_ex(
-                lines, tx, proto, chat_id, &model_id, &HashSet::new(), None,
+            let (error_info, sent_any, failed_inline, up_usage) = wb_sse::stream_forward_ex_with_cut(
+                lines, tx, proto, chat_id, &model_id, encoded, None,
+                || super::transport_cut_from_slot(&read_slot),
             );
             // 流结束：接管路径的对冲会话名额在此 idle 注销（stream_forward_ex 同步
             // 消费完行源，此后名额不再承载推理；排队退避等路径不再占用对冲名额）
             drop(hedge_slot);
-            // 胜者行源读错误（h2 RST 等掐断）合并进错误归因
-            let error_info = super::wb_route::merge_transport_cut_info(error_info, &read_slot);
             let duration_ms = start_ts.elapsed().as_millis() as u64;
             let ok = error_info.is_none() && !failed_inline;
             let (pt, ct) = up_usage.as_ref().map(wb_sse::u64_pair).unwrap_or((0, 0));
@@ -1696,6 +1694,7 @@ pub async fn codearts_aggregate_chat(
     proto: Protocol,
     key_id: String,
     guard: InflightGuard,
+    encoded: HashSet<String>,
 ) -> Response {
     let model_out = model.clone();
     let result = super::stream_runtime().spawn_blocking(move || {
@@ -1885,7 +1884,7 @@ pub async fn codearts_aggregate_chat(
             // 因此等待不可被客户端中断，靠 queue_deadline 总预算兜底。
             let mut cur = reader0;
             loop {
-                    let lines = match wb_upstream::lines_with_first_byte_timeout_interruptible(cur) {
+                    let mut lines = match wb_upstream::lines_with_first_byte_timeout_interruptible(cur) {
                         Ok(l) => l,
                         Err(()) => {
                             // 首字超时归因为模型级繁忙（同流式路径）：不动账号，
@@ -1896,8 +1895,18 @@ pub async fn codearts_aggregate_chat(
                         }
                     };
                     let agg_chat_id = format!("chatcmpl-{}", now_ts());
-                    let (resp, error) = wb_sse::aggregate(lines, &agg_chat_id, None);
+                    let (resp, error) = wb_sse::aggregate(&mut lines, &agg_chat_id, None);
                     let duration_ms = start_ts.elapsed().as_millis() as u64;
+                    // 读错误被行迭代器折叠成 EOF，不能把截断的工具参数投影为成功响应。
+                    if let Some(e) = lines.take_read_error() {
+                        exhausted_status = 502;
+                        last_err = super::transport_cut_note(&format!("{} {e}", super::TRANSPORT_CUT_MSG_PREFIX));
+                        attempted.push(state.codearts_pool.name_of(&picked.uid));
+                        state.logger.log_request("codearts", "POST", proto.log_path(), &model,
+                            stream, 502, &picked.uid, duration_ms, &key_name,
+                            &state.codearts_pool.name_of(&picked.uid), Some(&last_err));
+                        break;
+                    }
                     match (resp, error) {
                         (Some(mut r), None) => {
                             r["model"] = json!(model);
@@ -1994,16 +2003,7 @@ pub async fn codearts_aggregate_chat(
 
     match result {
         Ok(Ok(resp)) => {
-            let body = match proto {
-                Protocol::Anthropic => wb_sse::completion_to_anthropic(
-                    &resp, &format!("msg_{}", now_ts()), &model_out, None,
-                ),
-                Protocol::OpenAiText => wb_sse::completion_to_text(&resp, &model_out),
-                Protocol::Responses => super::wb_responses::completion_to_responses(
-                    &resp, &format!("resp_{}", now_ts()), &model_out, &HashSet::new(),
-                ),
-                Protocol::OpenAi => resp,
-            };
+            let body = super::routes::project_completion(proto, resp, &model_out, &encoded);
             Response::builder()
                 .header("content-type", "application/json")
                 .body(Body::from(body.to_string()))
@@ -2033,6 +2033,50 @@ pub async fn codearts_aggregate_chat(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn responses_codearts_restores_namespace_in_stream_and_json() {
+        let chunk = json!({"choices":[{"delta":{"tool_calls":[
+            {"index":0,"id":"a","function":{"name":"repo__read","arguments":"{}"}},
+            {"index":1,"id":"b","function":{"name":"native__tool","arguments":"{}"}}
+        ]}}]});
+        wb_sse::responses_tests::assert_tool_roundtrip(
+            vec![format!("data: {chunk}"), "data: [DONE]".into()], None,
+        );
+    }
+
+    #[test]
+    fn responses_codearts_errors_and_cut_emit_only_failed_terminal() {
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        send_stream_error(&tx, Protocol::Responses, 429, "queued");
+        let failed = wb_sse::responses_tests::terminal(rx, "response.failed");
+        assert_eq!(failed["error"]["code"], "429");
+        assert_eq!(failed["status"], "failed");
+
+        for cut in [false, true] {
+            let mut lines = vec![r#"data: {"choices":[{"delta":{"content":"partial"}}]}"#.to_string()];
+            let slot = wb_upstream::new_read_err_slot();
+            if cut {
+                *slot.lock().unwrap() = Some("connection reset".into());
+            } else {
+                lines.push(r#"data: {"error_code":"ModelArts.81003","error_msg":"busy"}"#.into());
+            }
+            let (tx, rx) = tokio::sync::mpsc::channel(32);
+            let (err, sent, inline, _) = wb_sse::stream_forward_ex_with_cut(
+                wb_upstream::InterruptibleLines::from_iterator(Box::new(lines.into_iter())),
+                &tx, Protocol::Responses, "resp_ca", "m", &HashSet::new(), None,
+                || super::super::transport_cut_from_slot(&slot),
+            );
+            assert!(sent);
+            assert_eq!(inline, !cut);
+            assert_eq!(err.is_some(), cut);
+            let failed = wb_sse::responses_tests::terminal(rx, "response.failed");
+            assert_eq!(failed["id"], "resp_ca");
+            assert_eq!(failed["status"], "failed");
+            let detail = failed["error"]["message"].as_str().unwrap();
+            assert!(detail.contains(if cut { "connection reset" } else { "ModelArts.81003" }));
+        }
+    }
 
     #[test]
     fn url_anchored_to_snap_host() {

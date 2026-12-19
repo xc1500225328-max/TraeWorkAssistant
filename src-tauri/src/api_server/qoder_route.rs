@@ -49,7 +49,7 @@ use super::wb_upstream::{
     ReadErrSlot, InterruptibleLines,
 };
 use super::{ApiSharedState, ErrKind, InflightGuard};
-use crate::api_server::routes::{anthropic_error, openai_error, Protocol, stream_msg_or_fallback};
+use crate::api_server::routes::{anthropic_error, openai_error, send_stream_error, Protocol};
 use crate::tasks::qoder_common::QoderCreds;
 use crate::tasks::qoder_upstream::{self, ErrMeta, UpstreamKind};
 
@@ -772,7 +772,7 @@ pub(super) fn run_qoder_stream(
     let Some(entry) = qoder_upstream::resolve(model, qoder_upstream::QoderRegion::Cn) else {
         let msg = format!("model {model} not in Qoder catalog");
         state.logger.log_request(
-            "qoder", "POST", "/v1/chat/completions", model, true, 404, "-",
+            "qoder", "POST", proto.log_path(), model, true, 404, "-",
             start_ts.elapsed().as_millis() as u64, &key_name, "", Some(&msg),
         );
         state.record_usage_qoder(model, "-", key_id, false, true,
@@ -788,7 +788,7 @@ pub(super) fn run_qoder_stream(
             "upstream 404 error: model {model} only available in Qoder Global region, not yet supported"
         );
         state.logger.log_request(
-            "qoder", "POST", "/v1/chat/completions", model, true, 404, "-",
+            "qoder", "POST", proto.log_path(), model, true, 404, "-",
             start_ts.elapsed().as_millis() as u64, &key_name, "", Some(&msg),
         );
         state.record_usage_qoder(model, "-", key_id, false, true,
@@ -813,7 +813,7 @@ pub(super) fn run_qoder_stream(
             "upstream 400 error: 模型 {model} 不支持视觉输入（{why}），请移除图片或改用支持视觉的模型"
         );
         state.logger.log_request(
-            "qoder", "POST", "/v1/chat/completions", model, true, 400, "-",
+            "qoder", "POST", proto.log_path(), model, true, 400, "-",
             start_ts.elapsed().as_millis() as u64, &key_name, "", Some(&msg),
         );
         state.record_usage_qoder(model, "-", key_id, false, true,
@@ -964,7 +964,7 @@ pub(super) fn run_qoder_stream(
                 note_model_server_cooldown(model);
             }
             state.logger.log_request(
-                "qoder", "POST", "/v1/chat/completions", model, true, 503, "none",
+                "qoder", "POST", proto.log_path(), model, true, 503, "none",
                 duration_ms, &key_name, "", Some(&exhaust_msg),
             );
             // issue #158 P1：池级指纹拦截短记忆（对齐 trae/buddy 池）——空完成主导
@@ -1019,7 +1019,7 @@ pub(super) fn run_qoder_stream(
                         empty_hits, tried.len(), healthy_total, hard_credit_cnt, cut_hits, "qoder",
                     );
                     state.logger.log_request(
-                        "qoder", "POST", "/v1/chat/completions", model, true, 503, "none",
+                        "qoder", "POST", proto.log_path(), model, true, 503, "none",
                         duration_ms, &key_name, "", Some(&exhaust_msg),
                     );
                     // issue #158 P1：池级指纹拦截短记忆（对齐 trae/buddy 池）——空完成
@@ -1079,7 +1079,7 @@ pub(super) fn run_qoder_stream(
         let creds: QoderCreds = match state.qoder_identity.as_ref() {
             None => {
                 state.logger.log_request(
-                    "qoder", "POST", "/v1/chat/completions", model, true, 503, &picked.uid,
+                    "qoder", "POST", proto.log_path(), model, true, 503, &picked.uid,
                     start_ts.elapsed().as_millis() as u64, &key_name,
                     &state.qoder_pool.name_of(&picked.uid), Some("qoder identity 回调未注入"),
                 );
@@ -1108,7 +1108,7 @@ pub(super) fn run_qoder_stream(
                         safe_slice(&e, 200)
                     ));
                     state.logger.log_request(
-                        "qoder", "POST", "/v1/chat/completions", model, true, 503, &picked.uid,
+                        "qoder", "POST", proto.log_path(), model, true, 503, &picked.uid,
                         start_ts.elapsed().as_millis() as u64, &key_name,
                         &state.qoder_pool.name_of(&picked.uid), Some("凭证解析失败"),
                     );
@@ -1157,7 +1157,7 @@ pub(super) fn run_qoder_stream(
             Ok(b) => b,
             Err(e) => {
                 state.logger.log_request(
-                    "qoder", "POST", "/v1/chat/completions", model, true, 500, &picked.uid,
+                    "qoder", "POST", proto.log_path(), model, true, 500, &picked.uid,
                     start_ts.elapsed().as_millis() as u64, &key_name,
                     &state.qoder_pool.name_of(&picked.uid), Some(&e),
                 );
@@ -1237,9 +1237,11 @@ pub(super) fn run_qoder_stream(
                     // 竞速胜者行源（原始上游行）统一翻译后喂 stream_forward_ex
                     let ilines = translate_race_lines(race, err_slot.clone(), chat_id, model);
                     let (error_info, sent_any, failed_inline, usage) =
-                        wb_sse::stream_forward_ex(
-                            ilines, tx, proto, chat_id, model, encoded,
-                            tool_alias.as_ref(),
+                        wb_sse::stream_forward_ex_with_cut(
+                            ilines, tx, proto, chat_id, model, encoded, tool_alias.as_ref(),
+                            || safe_lock(&err_slot).as_ref()
+                                .filter(|m| m.kind == UpstreamKind::TransportCut)
+                                .map(|m| (super::TRANSPORT_CUT_CODE, m.message.clone())),
                         );
                     let duration_ms = start_ts.elapsed().as_millis() as u64;
                     let meta = err_slot
@@ -1275,7 +1277,7 @@ pub(super) fn run_qoder_stream(
                                         &session_ctx_from_ids(&peek, win_session_ids.as_ref()),
                                     );
                                     state.logger.log_request_ttfb(
-                                        "qoder", "POST", "/v1/chat/completions", model, true,
+                                        "qoder", "POST", proto.log_path(), model, true,
                                         400, &win_uid, duration_ms, Some(ttfb_ms), &key_name,
                                         &state.qoder_pool.name_of(&win_uid), Some(&full),
                                     );
@@ -1300,7 +1302,7 @@ pub(super) fn run_qoder_stream(
                                             &session_ctx_from_ids(&peek, win_session_ids.as_ref()),
                                         );
                                         state.logger.log_request_ttfb(
-                                            "qoder", "POST", "/v1/chat/completions", model, true,
+                                            "qoder", "POST", proto.log_path(), model, true,
                                             200, &win_uid, duration_ms, Some(ttfb_ms), &key_name,
                                             &state.qoder_pool.name_of(&win_uid), Some(&msg),
                                         );
@@ -1338,7 +1340,7 @@ pub(super) fn run_qoder_stream(
                                                 &session_ctx(&peek),
                                             );
                                             state.logger.log_request(
-                                                "qoder", "POST", "/v1/chat/completions",
+                                                "qoder", "POST", proto.log_path(),
                                                 model, true, 429, &win_uid, duration_ms,
                                                 &key_name,
                                                 &state.qoder_pool.name_of(&win_uid),
@@ -1427,7 +1429,7 @@ pub(super) fn run_qoder_stream(
                                 &session_ctx_from_ids(&peek, win_session_ids.as_ref()),
                             );
                             state.logger.log_request_ttfb(
-                                "qoder", "POST", "/v1/chat/completions", model, true, 200,
+                                "qoder", "POST", proto.log_path(), model, true, 200,
                                 &win_uid, duration_ms, Some(ttfb_ms), &key_name,
                                 &state.qoder_pool.name_of(&win_uid), Some(&msg),
                             );
@@ -1443,32 +1445,10 @@ pub(super) fn run_qoder_stream(
                                     &session_ctx_from_ids(&peek, win_session_ids.as_ref()),
                                 );
                                 state.logger.log_request_ttfb(
-                                    "qoder", "POST", "/v1/chat/completions", model, true, 200,
+                                    "qoder", "POST", proto.log_path(), model, true, 200,
                                     &win_uid, duration_ms, Some(ttfb_ms), &key_name,
                                     &state.qoder_pool.name_of(&win_uid),
                                     Some("流内失败已透传客户端"),
-                                );
-                                return;
-                            }
-                            // P2-2：传输层掐断且内容已流出（翻译层 EOF 不补 [DONE] →
-                            // stream_forward_ex 视作 EOF 断流并补终止帧，error_info 为
-                            // 空，若无此检查会被当成功落账+绑粘性）——按失败落账，
-                            // 不绑粘性、不记成功、不冷却（账号无关）
-                            if matches!(
-                                meta.as_ref().map(|m| m.kind),
-                                Some(UpstreamKind::TransportCut)
-                            ) {
-                                state.record_usage_cached(super::usage::UsageBucket::Qoder, cached);
-                                state.record_usage_qoder(
-                                    model, &win_uid, key_id, false, true, duration_ms,
-                                    pt, ct, Some(ttfb_ms), credits, original_credits,
-                                    &session_ctx_from_ids(&peek, win_session_ids.as_ref()),
-                                );
-                                state.logger.log_request_ttfb(
-                                    "qoder", "POST", "/v1/chat/completions", model, true, 200,
-                                    &win_uid, duration_ms, Some(ttfb_ms), &key_name,
-                                    &state.qoder_pool.name_of(&win_uid),
-                                    Some("传输层掐断（内容已流出）→ 就地收尾落账失败"),
                                 );
                                 return;
                             }
@@ -1501,7 +1481,7 @@ pub(super) fn run_qoder_stream(
                                 state.qoder_sticky.save(&state.data_dir);
                             }
                             state.logger.log_request_ttfb(
-                                "qoder", "POST", "/v1/chat/completions", model, true, 200,
+                                "qoder", "POST", proto.log_path(), model, true, 200,
                                 &win_uid, duration_ms, Some(ttfb_ms), &key_name,
                                 &state.qoder_pool.name_of(&win_uid), None,
                             );
@@ -1555,7 +1535,7 @@ pub(super) fn run_qoder_stream(
                                         &session_ctx(&peek),
                                     );
                                     state.logger.log_request(
-                                        "qoder", "POST", "/v1/chat/completions", model, true,
+                                        "qoder", "POST", proto.log_path(), model, true,
                                         429, &picked.uid, duration_ms, &key_name,
                                         &state.qoder_pool.name_of(&picked.uid),
                                         Some("模型冷却中，终止轮换"),
@@ -1603,7 +1583,7 @@ pub(super) fn run_qoder_stream(
                                 now_cn_timestamp()
                             ));
                             state.logger.log_request(
-                                "qoder", "POST", "/v1/chat/completions", model, true, status,
+                                "qoder", "POST", proto.log_path(), model, true, status,
                                 &picked.uid, start_ts.elapsed().as_millis() as u64, &key_name,
                                 &state.qoder_pool.name_of(&picked.uid),
                                 Some(&format!("upstream status={status}")),
@@ -1624,7 +1604,7 @@ pub(super) fn run_qoder_stream(
                                 start_ts.elapsed().as_millis() as u64, 0, 0,
                                 None, None, None, &session_ctx(&peek));
                             state.logger.log_request(
-                                "qoder", "POST", "/v1/chat/completions", model, true, status,
+                                "qoder", "POST", proto.log_path(), model, true, status,
                                 &picked.uid, start_ts.elapsed().as_millis() as u64, &key_name,
                                 &state.qoder_pool.name_of(&picked.uid), Some(&msg),
                             );
@@ -1651,6 +1631,7 @@ pub async fn qoder_aggregate_chat(
     proto: Protocol,
     key_id: String,
     guard: InflightGuard,
+    encoded: HashSet<String>,
 ) -> Response {
     let model_out = model.clone();
     // 聚合含分级重试（同号退避最长 60s×N），迁入 stream_runtime 专用阻塞池
@@ -1819,7 +1800,7 @@ pub async fn qoder_aggregate_chat(
                     ));
                 }
                 state.logger.log_request(
-                    "qoder", "POST", "/v1/chat/completions", &model, stream, 503, "none",
+                    "qoder", "POST", proto.log_path(), &model, stream, 503, "none",
                     duration_ms, &key_name, "", Some(&exhaust_msg),
                 );
                 return Err(exhaust_msg);
@@ -2044,7 +2025,7 @@ pub async fn qoder_aggregate_chat(
                             Some(qoder_upstream::UpstreamKind::TransportCut)
                         ) {
                             state.logger.log_request_ttfb(
-                                "qoder", "POST", "/v1/chat/completions", &model, stream, 200,
+                                "qoder", "POST", proto.log_path(), &model, stream, 200,
                                 &win_uid, duration_ms, Some(ttfb_ms), &key_name,
                                 &state.qoder_pool.name_of(&win_uid),
                                 Some("传输层掐断（部分响应已丢弃）→ 换号重试"),
@@ -2090,7 +2071,7 @@ pub async fn qoder_aggregate_chat(
                                     state.qoder_sticky.save(&state.data_dir);
                                 }
                                 state.logger.log_request_ttfb(
-                                    "qoder", "POST", "/v1/chat/completions", &model, stream, 200,
+                                    "qoder", "POST", proto.log_path(), &model, stream, 200,
                                     &win_uid, duration_ms, Some(ttfb_ms), &key_name,
                                     &state.qoder_pool.name_of(&win_uid), None,
                                 );
@@ -2110,7 +2091,7 @@ pub async fn qoder_aggregate_chat(
                                         &session_ctx_from_ids(&peek, win_session_ids.as_ref()),
                                     );
                                     state.logger.log_request_ttfb(
-                                        "qoder", "POST", "/v1/chat/completions", &model, stream,
+                                        "qoder", "POST", proto.log_path(), &model, stream,
                                         400, &win_uid, duration_ms, Some(ttfb_ms), &key_name,
                                         &state.qoder_pool.name_of(&win_uid), Some(&full),
                                     );
@@ -2146,7 +2127,7 @@ pub async fn qoder_aggregate_chat(
                                                     &session_ctx(&peek),
                                                 );
                                                 state.logger.log_request_ttfb(
-                                                    "qoder", "POST", "/v1/chat/completions",
+                                                    "qoder", "POST", proto.log_path(),
                                                     &model, stream, 429, &win_uid, duration_ms,
                                                     Some(ttfb_ms), &key_name,
                                                     &state.qoder_pool.name_of(&win_uid),
@@ -2193,7 +2174,7 @@ pub async fn qoder_aggregate_chat(
                                     now_cn_timestamp()
                                 ));
                                 state.logger.log_request_ttfb(
-                                    "qoder", "POST", "/v1/chat/completions", &model, stream, 200,
+                                    "qoder", "POST", proto.log_path(), &model, stream, 200,
                                     &win_uid, duration_ms, Some(ttfb_ms), &key_name,
                                     &state.qoder_pool.name_of(&win_uid), Some(&msg),
                                 );
@@ -2205,7 +2186,7 @@ pub async fn qoder_aggregate_chat(
                                 empty_hits += 1;
                                 state.qoder_pool.note_error(&win_uid, ErrKind::Server);
                                 state.logger.log_request_ttfb(
-                                    "qoder", "POST", "/v1/chat/completions", &model, stream, 502,
+                                    "qoder", "POST", proto.log_path(), &model, stream, 502,
                                     &win_uid, duration_ms, Some(ttfb_ms), &key_name,
                                     &state.qoder_pool.name_of(&win_uid),
                                     Some("empty response"),
@@ -2244,7 +2225,7 @@ pub async fn qoder_aggregate_chat(
                                             start_ts.elapsed().as_millis() as u64, 0, 0,
                                             None, None, None, &session_ctx(&peek));
                                         state.logger.log_request(
-                                            "qoder", "POST", "/v1/chat/completions", &model,
+                                            "qoder", "POST", proto.log_path(), &model,
                                             stream, 429, &picked.uid,
                                             start_ts.elapsed().as_millis() as u64, &key_name,
                                             &state.qoder_pool.name_of(&picked.uid),
@@ -2287,7 +2268,7 @@ pub async fn qoder_aggregate_chat(
                                 // usage（原聚合路径每次换号多记一条失败，qoder 桶
                                 // requests/errors 虚高）；最终 no-healthy 由取号分支记录
                                 state.logger.log_request(
-                                    "qoder", "POST", "/v1/chat/completions", &model, stream,
+                                    "qoder", "POST", proto.log_path(), &model, stream,
                                     status, &picked.uid,
                                     start_ts.elapsed().as_millis() as u64, &key_name,
                                     &state.qoder_pool.name_of(&picked.uid),
@@ -2303,7 +2284,7 @@ pub async fn qoder_aggregate_chat(
                                     start_ts.elapsed().as_millis() as u64, 0, 0,
                                     None, None, None, &session_ctx(&peek));
                                 state.logger.log_request(
-                                    "qoder", "POST", "/v1/chat/completions", &model, stream,
+                                    "qoder", "POST", proto.log_path(), &model, stream,
                                     status, &picked.uid,
                                     start_ts.elapsed().as_millis() as u64, &key_name,
                                     &state.qoder_pool.name_of(&picked.uid),
@@ -2326,26 +2307,7 @@ pub async fn qoder_aggregate_chat(
 
     match result {
         Ok(Ok(resp)) => {
-            let body = match proto {
-                // tool_alias 传 None：resp 来自闭包内 aggregate（流式收集阶段已回改
-                // 原名，逆映射此处幂等无操作）；且 tool_alias 被 move 进
-                // spawn_blocking 闭包，作用域不可达
-                Protocol::Anthropic => wb_sse::completion_to_anthropic(
-                    &resp,
-                    &format!("msg_{}", now_ts()),
-                    &model_out,
-                    None,
-                ),
-                Protocol::OpenAiText => wb_sse::completion_to_text(&resp, &model_out),
-                Protocol::Responses => super::wb_responses::completion_to_responses(
-                    &resp,
-                    &format!("resp_{}", now_ts()),
-                    &model_out,
-                    // Qoder 无 namespace 展平编码（Responses 分支为防御性兜底）
-                    &std::collections::HashSet::new(),
-                ),
-                Protocol::OpenAi => resp,
-            };
+            let body = super::routes::project_completion(proto, resp, &model_out, &encoded);
             Response::builder()
                 .header("content-type", "application/json")
                 .body(Body::from(body.to_string()))
@@ -2386,44 +2348,6 @@ fn now_ts() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
-}
-
-/// 流内错误帧下发（自抄 send_stream_error_wb：私有不可复用；形态同构）
-fn send_stream_error(
-    tx: &tokio::sync::mpsc::Sender<Result<bytes::Bytes, std::io::Error>>,
-    proto: Protocol,
-    code: i64,
-    msg: &str,
-) {
-    let msg = stream_msg_or_fallback(msg, code);
-    match proto {
-        Protocol::Anthropic => {
-            let err = json!({"type":"error","error":{"type":"api_error","message":msg}});
-            let _ = tx.blocking_send(Ok(bytes::Bytes::from(format!(
-                "event: error\ndata: {}\n\n",
-                err
-            ))));
-        }
-        Protocol::Responses => {
-            let resp = json!({
-                "id": format!("resp_{}", now_ts()),
-                "object": "response",
-                "status": "failed",
-                "output": [],
-                "error": {"code": code.to_string(), "message": msg},
-            });
-            let body = json!({"type": "response.failed", "response": resp});
-            let _ = tx.blocking_send(Ok(bytes::Bytes::from(format!(
-                "event: response.failed\ndata: {}\n\n",
-                body
-            ))));
-        }
-        _ => {
-            let body = json!({"error": { "message": msg, "type": "api_error", "code": code }});
-            let _ = tx.blocking_send(Ok(bytes::Bytes::from(format!("data: {}\n\n", body))));
-            let _ = tx.blocking_send(Ok(bytes::Bytes::from("data: [DONE]\n\n")));
-        }
-    }
 }
 
 /// 字符串 code 变体（轮换耗尽收尾专用）：错误 code 保持字符串 "no_healthy_account"
@@ -2476,6 +2400,37 @@ fn internal_error_response() -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn responses_restores_namespace_after_qoder_alias_in_stream_and_json() {
+        let payload = json!({"choices":[{"delta":{"tool_calls":[
+            {"index":0,"id":"a","function":{"name":"alias","arguments":"{}"}},
+            {"index":1,"id":"b","function":{"name":"native__tool","arguments":"{}"}}
+        ]}}]});
+        let envelope = json!({"statusCodeValue":200, "body":payload.to_string()});
+        let lines = vec![format!("data: {envelope}"), "data: [DONE]".into()];
+        let translated = qoder_upstream::QoderTranslate::new(
+            lines.into_iter(), Arc::new(Mutex::new(None)), "resp_1", "m",
+        );
+        let aliases = HashMap::from([("alias".to_string(), "repo__read".to_string())]);
+        wb_sse::responses_tests::assert_tool_roundtrip(translated.collect(), Some(&aliases));
+    }
+
+    #[test]
+    fn responses_qoder_errors_emit_only_failed_terminal() {
+        for code in ["400", "no_healthy_account"] {
+            let (tx, rx) = tokio::sync::mpsc::channel(8);
+            if code == "400" {
+                send_stream_error(&tx, Protocol::Responses, 400, "bad request");
+            } else {
+                send_stream_error_named(&tx, Protocol::Responses, code, "exhausted");
+            }
+            let failed = wb_sse::responses_tests::terminal(rx, "response.failed");
+            assert_eq!(failed["status"], "failed");
+            assert_eq!(failed["error"]["code"], code);
+            assert_eq!(failed["output"], json!([]));
+        }
+    }
 
     // ==================== issue #90 修复①：Server 渐进模型级冷却 ====================
 

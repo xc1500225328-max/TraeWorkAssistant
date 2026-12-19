@@ -323,7 +323,7 @@ fn responses_object(id: &str, model: &str, status: &str, output: Vec<Value>, usa
     obj
 }
 
-/// Buddy 和 Trae 共用同一套 Responses 事件与工具分片缓冲。上游解析器决定何时
+/// 各池共用同一套 Responses 事件与工具分片缓冲。上游解析器决定何时
 /// 提交首帧和终态，避免换号时重复创建响应，或把传输掐断投影为成功。
 pub(super) struct ResponsesStream<'a> {
     tx: &'a Sender,
@@ -481,14 +481,12 @@ impl<'a> ResponsesStream<'a> {
 /// 流式转发：WB SSE → 客户端协议帧（扩展返回）
 ///
 /// 返回 (流内错误, 是否已发送过数据, 流内失败已就地下发, usage)：
-/// - error_info：尚未向下游发送任何数据时捕获的流内错误（调用方据此换号重试）；
+/// - error_info：首帧前的流内错误或传输掐断哨兵（仅未流出时可换号重试）；
 /// - failed_inline：流内失败事件（response.failed / error 帧）已就地透传客户端——
 ///   调用方不得再按成功收尾（不记成功、不清冷却、不绑定粘性），也不应重试
 ///   （错误已原样给到客户端，重试会造成重复流）。
 /// - 行源须为可中断行源：上游停滞期间每 LINE_POLL 检查一次客户端断连
 ///   （tx.is_closed()），断连即终止转发（上游连接与账号并发槽随 Drop 释放）
-// 宏内末次赋值（text_block_open）在收尾路径后不再读取，属预期行为（对齐 sse.rs）
-#[allow(unused_assignments)]
 pub fn stream_forward_ex(
     lines: InterruptibleLines,
     tx: &Sender,
@@ -497,6 +495,21 @@ pub fn stream_forward_ex(
     model: &str,
     encoded: &HashSet<String>,
     tool_alias: Option<&ToolAliasReverse>,
+) -> (Option<(i64, String)>, bool, bool, Option<Value>) {
+    stream_forward_ex_with_cut(lines, tx, proto, chat_id, model, encoded, tool_alias, || None)
+}
+
+/// 桥接行源把读错误留在共享槽中，必须在 EOF 收尾前判定，避免先发 response.completed。
+#[allow(clippy::too_many_arguments, unused_assignments)]
+pub(super) fn stream_forward_ex_with_cut(
+    lines: InterruptibleLines,
+    tx: &Sender,
+    proto: crate::api_server::routes::Protocol,
+    chat_id: &str,
+    model: &str,
+    encoded: &HashSet<String>,
+    tool_alias: Option<&ToolAliasReverse>,
+    bridge_cut: impl FnOnce() -> Option<(i64, String)>,
 ) -> (Option<(i64, String)>, bool, bool, Option<Value>) {
     let mut parser = WbSseParser::new(lines);
     let mut sent_any = false;
@@ -926,14 +939,8 @@ pub fn stream_forward_ex(
                         }
                         crate::api_server::routes::Protocol::Anthropic => unreachable!(),
                         crate::api_server::routes::Protocol::Responses => {
-                            // 审查修复（macOS #1）：噪声帧门控——纯噪声帧（空 delta、
-                            // 无 finish、无 usage）不再提前下发 created / 置 sent_any。
-                            // 原实现空 delta chunk 也触发 created：空完成换号重试失效
-                            // （调用方据 sent_any 误判「已发送数据」不再重试），且真
-                            // 换号会向已含 created 的流拼接第二份响应（与下方 P2-9
-                            // 注释矛盾）。对齐 OpenAi 分支整帧跳过口径：仅载荷帧
-                            // （正文/思考/工具调用/finish/usage 任一非空）触发
-                            if frame_has_payload || frame_has_usage || !finish.is_empty() {
+                            // 单独的 usage / finish 不能开启响应，否则空完成换号会重复发 created。
+                            if frame_has_payload {
                                 responses.start();
                                 sent_any = true;
                             }
@@ -952,35 +959,21 @@ pub fn stream_forward_ex(
         }
     }
 
-    // 上游断流（EOF 未收到 Done/Error 事件）优雅收尾（审查 P1-5，对齐
-    // sse.rs SOLO finish_stream 语义）：已有内容 → 按协议补齐终止帧，避免
-    // 严格客户端因未闭合的 content_block / message 项挂起；零内容不伪装
-    // 成功，走下方空完成哨兵换号重试
-    if error_info.is_none() && !finished && !failed_inline && has_content && !tx.is_closed() {
-        finish_stream!();
-        sent_any = true;
-    }
-
-    // 传输层掐断哨兵（issue #158 P2-2）：EOF 伴随底层读错误（h2 RST_STREAM/
-    // 连接重置掐断长流）→ 哨兵上抛，对齐 Trae 池 sse.rs 口径。仅对直连
-    // InterruptibleLines 的调用方生效（custom 池流式；Qoder/Buddy 竞速桥接
-    // 路径的错误在 wb_upstream 共享槽，由路由层取出合并）。守卫与 EOF 断流
-    // 兜底同型：正常 Done 收尾（finished）/ 流内失败（failed_inline）不算
-    // 掐断；有内容时上方分支已补齐终止帧（客户端看到完整收尾），此处只补
-    // 上抛——调用方按失败落账（不绑粘性不记成功）；零内容时覆盖空完成哨兵
-    //（调用方换号且不计空完成指纹）
-    // issue #213 S1b（轻量处理）：本函数返回值是四元组（调用方多处解构），
-    // 断流现场字段 sent_bytes / last_frame_kind（累计 payload 字节数、最后
-    // 帧类型 Chunk/Error/Done）暂不追加——改动面过大；归因现场可用信息 =
-    // has_content（本函数局部）+ 上抛的底层读错误文本（已含在哨兵 msg 中，
-    // 覆盖 cut 关键词库 mod.rs::is_transport_cut_text 全部形态）。后续如需
-    // 字节级断点归因，先把返回值升级为结构体再补两字段。
+    // EOF 未收到 Done/Error。正常 EOF 保留原收尾，确认读错误时按掐断落账。
+    // Responses 已输出内容时仅发 failed，空流留给调用方重试，不发任何终帧。
     if error_info.is_none() && !finished && !failed_inline {
-        if let Some(e) = parser.take_read_error() {
-            error_info = Some((
-                super::TRANSPORT_CUT_CODE,
-                format!("{} {}", super::TRANSPORT_CUT_MSG_PREFIX, e),
-            ));
+        error_info = parser.take_read_error().map(|e| (
+            super::TRANSPORT_CUT_CODE,
+            format!("{} {}", super::TRANSPORT_CUT_MSG_PREFIX, e),
+        )).or_else(bridge_cut);
+        if has_content && !tx.is_closed() {
+            match (proto, &error_info) {
+                (crate::api_server::routes::Protocol::Responses, Some((_, msg))) => {
+                    responses.fail("502", msg);
+                }
+                _ => finish_stream!(),
+            }
+            sent_any = true;
         }
     }
 
@@ -1325,6 +1318,59 @@ fn now_ts() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+pub(super) mod responses_tests {
+    use super::*;
+    use crate::api_server::routes::{project_completion, Protocol};
+
+    pub(crate) fn terminal(
+        mut rx: tokio::sync::mpsc::Receiver<Result<bytes::Bytes, std::io::Error>>,
+        expected: &str,
+    ) -> Value {
+        let mut terminal = None;
+        while let Ok(frame) = rx.try_recv() {
+            let frame = frame.unwrap();
+            let text = std::str::from_utf8(&frame).unwrap();
+            assert!(!text.contains("[DONE]"));
+            assert!(terminal.is_none(), "终帧后仍有输出: {text}");
+            let Some(data) = text.lines().find_map(|s| s.strip_prefix("data: ")) else { continue };
+            let event: Value = serde_json::from_str(data).unwrap();
+            if matches!(event["type"].as_str(), Some("response.completed" | "response.failed")) {
+                assert!(text.starts_with(&format!("event: {expected}\n")));
+                assert_eq!(event["type"], expected);
+                terminal = Some(event["response"].clone());
+            }
+        }
+        terminal.expect("缺少 Responses 终帧")
+    }
+
+    pub(crate) fn assert_tool_roundtrip(lines: Vec<String>, aliases: Option<&ToolAliasReverse>) {
+        let encoded = crate::api_server::wb_responses::encoded_tool_names(&json!({"tools": [
+            {"type":"namespace","name":"repo","tools":[{"type":"function","name":"read"}]},
+            {"type":"function","name":"native__tool"}
+        ]}));
+        let (completion, error) = aggregate(lines.iter().cloned(), "chat-1", aliases);
+        assert!(error.is_none());
+        let body = project_completion(Protocol::Responses, completion.unwrap(), "m", &encoded);
+        let (tx, rx) = tokio::sync::mpsc::channel(32);
+        let (err, sent, failed, _) = stream_forward_ex_with_cut(
+            InterruptibleLines::from_iterator(Box::new(lines.into_iter())),
+            &tx, Protocol::Responses, "resp_1", "m", &encoded, aliases, || None,
+        );
+        assert!(err.is_none() && sent && !failed);
+        for resp in [body, terminal(rx, "response.completed")] {
+            assert_eq!(resp["status"], "completed");
+            let calls = resp["output"].as_array().unwrap();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[0]["type"], "function_call");
+            assert_eq!(calls[0]["name"], "read");
+            assert_eq!(calls[0]["namespace"], "repo");
+            assert_eq!(calls[1]["name"], "native__tool");
+            assert!(calls[1].get("namespace").is_none());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1876,6 +1922,35 @@ mod tests {
             body.contains("data: [DONE]"),
             "EOF-with-content 分支应补齐终止帧，实际: {body}"
         );
+    }
+
+    #[test]
+    fn responses_direct_read_error_fails_after_partial_output() {
+        let lines = InterruptibleLines::from_reader(CutAfterFirstRead { n: 0 }).unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(32);
+        let (err, sent, _, _) = stream_forward_ex(
+            lines, &tx, crate::api_server::routes::Protocol::Responses,
+            "resp_cut", "m", &HashSet::new(), None,
+        );
+        assert!(sent);
+        assert_eq!(err.unwrap().0, super::super::TRANSPORT_CUT_CODE);
+        let failed = responses_tests::terminal(rx, "response.failed");
+        assert_eq!(failed["id"], "resp_cut");
+        assert_eq!(failed["status"], "failed");
+    }
+
+    #[test]
+    fn responses_finish_and_usage_only_leave_stream_retryable() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+        let (err, sent, failed, _) = stream_forward_ex(
+            lines(&[
+                r#"data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"total_tokens":1}}"#,
+                "data: [DONE]",
+            ]),
+            &tx, crate::api_server::routes::Protocol::Responses, "resp_empty", "m", &HashSet::new(), None,
+        );
+        assert_eq!(err.unwrap().0, super::super::EMPTY_COMPLETION_CODE);
+        assert!(!sent && !failed && rx.try_recv().is_err());
     }
 
     /// 正常 [DONE] 收尾不得被误判为掐断（finished 守卫）

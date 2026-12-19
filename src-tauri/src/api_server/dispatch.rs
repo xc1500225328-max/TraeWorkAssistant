@@ -69,10 +69,6 @@ pub enum TargetPool {
 }
 
 impl TargetPool {
-    pub(super) fn supports_responses(self) -> bool {
-        matches!(self, Self::Buddy | Self::BuddyAi | Self::Trae)
-    }
-
     pub fn as_str(self) -> &'static str {
         match self {
             TargetPool::Trae => "trae",
@@ -259,8 +255,6 @@ pub fn save_policy(data_dir: &Path, policy: &DispatchPolicy) -> Result<(), Strin
 // Copy 随 issue #186 候选链摘要取消：NoHealthy 携带 String 后不可 Copy
 #[derive(Debug, Clone, PartialEq)]
 pub enum DispatchError {
-    /// 当前模型或指定的候选链没有支持 Responses 的源。
-    UnsupportedResponses,
     /// 仅 Buddy 源模型且 wb_enabled=false（保持现有 wb_upstream_disabled 语义）
     WbDisabled,
     /// 仅 Qoder 源模型且 qoder_enabled=false（同 WbDisabled 语义镜像）
@@ -588,14 +582,6 @@ fn parse_chain(list: &[String]) -> Vec<ChainNode> {
 ///   strategy=priority → priority 数组即链
 /// - fallback=false（存量关闭回退）→ 仅首节点（其余节点不参与选池与移交）
 pub(crate) fn effective_chain_nodes(policy: &DispatchPolicy, canonical: &str) -> Vec<ChainNode> {
-    chain_nodes_for_request(policy, canonical, false)
-}
-
-fn chain_nodes_for_request(
-    policy: &DispatchPolicy,
-    canonical: &str,
-    responses_only: bool,
-) -> Vec<ChainNode> {
     let mut nodes: Vec<ChainNode> = if let Some(list) = policy.per_model.get(canonical) {
         parse_chain(list)
     } else if let Some(list) = &policy.nodes {
@@ -608,10 +594,6 @@ fn chain_nodes_for_request(
     };
     if nodes.is_empty() {
         nodes.push(ChainNode::Auto); // 空链（含旧 smart 映射）≡ [auto]
-    }
-    // 禁用回退时也应选首个兼容节点。显式链过滤后为空时不能再补 auto。
-    if responses_only {
-        nodes.retain(|n| !matches!(n, ChainNode::Pool(p) if !p.supports_responses()));
     }
     if !policy.fallback {
         nodes.truncate(1); // 旧语义：fallback=false 仅首节点
@@ -717,30 +699,9 @@ pub fn resolve_target(
     key_id: Option<&str>,
     model_lock: bool,
 ) -> Result<Resolved, DispatchError> {
-    resolve_target_inner(state, model, body, key_id, model_lock, false)
-}
-
-pub(super) fn resolve_responses_target(
-    state: &Arc<ApiSharedState>,
-    model: &str,
-    body: &Value,
-    key_id: Option<&str>,
-    model_lock: bool,
-) -> Result<Resolved, DispatchError> {
-    resolve_target_inner(state, model, body, key_id, model_lock, true)
-}
-
-fn resolve_target_inner(
-    state: &Arc<ApiSharedState>,
-    model: &str,
-    body: &Value,
-    key_id: Option<&str>,
-    model_lock: bool,
-    responses_only: bool,
-) -> Result<Resolved, DispatchError> {
     // issue #239 模型锁：请求级逃生口——header `X-Aiwork-Model-Lock: 1`（路由层
-    // 解析后传入）或 body 字段 `aiwork_model_lock: true`（本函数读端点原始请求
-    // 体 peek：chat/messages/responses 直设即生效；completions 端点传的是
+    // 解析后传入）或 body 字段 `aiwork_model_lock: true`（chat/messages 传原始请求，
+    // Responses 在入口投影前读取并合入 model_lock；completions 端点传的是
     // prompt→messages 投影体，该字段不存在只能走 header；客户端中间层若会剥
     // 未知字段，header 是最稳妥口径）。锁定后跳过后台任务降级与长上下文降档，
     // 指定模型刚性透传，magpie 等中间路由可按需加锁
@@ -954,12 +915,12 @@ fn resolve_target_inner(
         .get(&canonical)
         .and_then(|l| l.enabled)
         .map_or(false, |e| !e);
-    // Trae 透传语义收窄：Qoder 目录命中的模型不再默认透传 Trae（透传会让
-    // Trae 上游报「模型不存在」；显式在 Trae 列表中的仍按双源处理）
+    // 只有全部目录都未命中才允许未知模型透传 Trae，避免纯 Custom 模型被截走。
+    let custom = super::custom_models::find_enabled_all(&state.data_dir, model);
     let trae_hit = !trae_model_disabled
-        && ((buddy_hit.is_none() && qoder_hit.is_none() && codearts_hit.is_none())
+        && ((buddy_hit.is_none() && qoder_hit.is_none() && codearts_hit.is_none() && custom.is_empty())
             || trae_list.iter().any(|m| canonical_id(&m.id) == canonical));
-    let mut sources = ModelSources {
+    let sources = ModelSources {
         buddy: buddy_hit,
         // 审查修复：Intl 专属模型源（CN 目录未命中、Intl 目录命中）
         buddy_intl_only,
@@ -969,26 +930,8 @@ fn resolve_target_inner(
         trae_final,
         qoder: qoder_hit,
         codearts: codearts_hit,
-        // v3 第四源：custom 上游组（P1 find_enabled_all，与 buddy/qoder 判定并列
-        // 全量收集后按序筛选同构；命中信息由执行路径重新按 data_dir 读取一致性
-        // 由 config_cache 5s TTL 保证，此处仅做源存在性与健康判定）
-        custom: super::custom_models::find_enabled_all(&state.data_dir, model),
+        custom,
     };
-
-    if responses_only {
-        // 保留目录命中判定，避免把仅由不支持的池收录的模型误作未知模型透传 Trae。
-        if !sources.custom.is_empty() && !in_trae(&sources.trae_final.0) {
-            sources.trae = false;
-        }
-        if forced_pool.is_some_and(|p| !p.supports_responses())
-            || (!sources.trae && sources.buddy.is_none())
-        {
-            return Err(DispatchError::UnsupportedResponses);
-        }
-        sources.qoder = None;
-        sources.codearts = None;
-        sources.custom.clear();
-    }
 
     let wb_enabled = state.wb_enabled.load(std::sync::atomic::Ordering::Relaxed);
     let qoder_enabled = state
@@ -1084,7 +1027,7 @@ fn resolve_target_inner(
     // - 其余：节点链展开——显式节点按链序保位；auto 原位对链上未出现的其余池
     //   按 smart 序兜底；显式空链 ≡ [auto]，缺省走存量映射。除 auto 展开外不再按
     //   POOL_FIXED_ORDER 无条件补尾（issue #239：per_model/显式链严格按链）
-    let mut order: Vec<TargetPool> = if let Some(p) = forced_pool {
+    let order: Vec<TargetPool> = if let Some(p) = forced_pool {
         vec![p]
     } else if let Some(b) = bind {
         let mut o = bind_pool_order(b);
@@ -1098,20 +1041,12 @@ fn resolve_target_inner(
         expand_chain_order(
             state,
             &policy,
-            &chain_nodes_for_request(&policy, &canonical, responses_only),
+            &effective_chain_nodes(&policy, &canonical),
             &canonical,
             &catalog,
             &sources,
         )
     };
-
-    // 在粘性与健康预检前过滤，首池、粘性命中及两条回退链共用相同的能力边界。
-    if responses_only {
-        order.retain(|p| p.supports_responses());
-        if !order.iter().any(|p| sources.has_source(*p)) {
-            return Err(DispatchError::UnsupportedResponses);
-        }
-    }
 
     // 会话池粘性（§4.4 软粘，TTL 60s，内存态不落盘）：命中且池仍在当前有效链上
     // 可用 → 直接沿用。Key 绑定池优先于粘性：粘性池 ≠ 绑定池时不沿用（重新按
@@ -2095,26 +2030,42 @@ mod tests {
     }
 
     #[test]
-    fn responses_filters_before_fallback_disabled_truncation() {
+    fn responses_chain_keeps_all_pools_and_respects_fallback_switch() {
+        use TargetPool::*;
+        let pools = [CodeArts, Qoder, BuddyAi, Trae, Buddy, Custom];
         let mut policy = policy_default();
+        policy.nodes = Some(pools.iter().map(|p| p.as_str().to_string()).collect());
+        let nodes = effective_chain_nodes(&policy, "m");
+        assert_eq!(merge_chain_order(&nodes, &[]), pools);
+        for pool in pools {
+            assert_eq!(bind_pool_order(pool.as_str())[0], pool);
+            assert_eq!(split_pool_prefix(&format!("{}/m", pool.as_str())), Some((pool, "m")));
+        }
         policy.fallback = false;
-        policy.nodes = Some(vec!["custom".into(), "trae".into(), "buddy".into()]);
-        assert_eq!(
-            chain_nodes_for_request(&policy, "m", true),
-            vec![ChainNode::Pool(TargetPool::Trae)],
-        );
-        assert_eq!(
-            effective_chain_nodes(&policy, "m"),
-            vec![ChainNode::Pool(TargetPool::Custom)],
-        );
+        assert_eq!(effective_chain_nodes(&policy, "m"), vec![ChainNode::Pool(CodeArts)]);
     }
 
     #[test]
-    fn responses_filters_before_selection_and_preserves_key_preference() {
+    fn responses_all_five_sources_are_selectable() {
+        let sources = ModelSources {
+            buddy: Some(("m".into(), None)),
+            buddy_intl_only: false,
+            buddy_in_both: true,
+            trae: true,
+            trae_final: ("m".into(), None, false),
+            qoder: Some("m".into()),
+            codearts: Some("m".into()),
+            custom: vec![],
+        };
+        for pool in POOL_FIXED_ORDER {
+            assert_eq!(sources.available(pool, true, true, true, true, true), pool != TargetPool::Custom);
+        }
+    }
+
+    #[test]
+    fn responses_custom_first_or_locked_and_key_preference() {
         let mut policy = policy_default();
-        policy.nodes = Some(vec![
-            "custom".into(), "qoder".into(), "trae".into(), "codearts".into(), "buddy".into(),
-        ]);
+        policy.nodes = Some(vec!["custom".into(), "trae".into(), "buddy".into()]);
         let f = fixture(&["glm-5.3"], Some(&["glm-5.3"]), Some(&policy));
         f.seed_healthy(true);
         f.seed_healthy(false);
@@ -2125,31 +2076,26 @@ mod tests {
                 "name": "glm-5.3", "base_url": "https://custom.example.invalid", "enabled": true
             })).unwrap(),
         ).unwrap();
-        let body = json!({"messages":[{"role":"user","content":"hi"}]});
-        let resolve = |key| resolve_responses_target(&f.state, "glm-5.3", &body, key, false).unwrap();
-        let first = resolve(None);
-        assert_eq!(first.pool, TargetPool::Trae);
-        assert_eq!(first.fallback_chain.len(), 1);
-        assert_eq!(first.fallback_chain[0].pool, TargetPool::Buddy);
-        let bound = resolve(Some("wb-key"));
+        let body = super::super::wb_responses::responses_to_chat(&json!({"input": "hi"})).unwrap();
+        let first = resolve_target(&f.state, "glm-5.3", &body, None, false).unwrap();
+        assert_eq!(first.pool, TargetPool::Custom);
+        assert!(first.fallback_chain.is_empty());
+        let bound = resolve_target(&f.state, "glm-5.3", &body, Some("wb-key"), false).unwrap();
         assert_eq!(bound.pool, TargetPool::Buddy);
-        assert_eq!(bound.fallback_chain.len(), 1);
-        assert_eq!(bound.fallback_chain[0].pool, TargetPool::Trae);
-    }
-
-    #[test]
-    fn responses_rejects_unsupported_pool_locks_and_strict_chain() {
-        let mut policy = policy_default();
-        policy.nodes = Some(vec!["qoder".into(), "custom".into(), "codearts".into()]);
-        let f = fixture(&["glm-5.3"], Some(&["glm-5.3"]), Some(&policy));
-        f.seed_healthy(true);
-        f.seed_healthy(false);
-        for model in ["glm-5.3", "qoder/glm-5.3", "codearts/glm-5.3", "custom/glm-5.3"] {
-            assert_eq!(
-                resolve_responses_target(&f.state, model, &json!({}), None, false).unwrap_err(),
-                DispatchError::UnsupportedResponses,
-            );
+        assert!(bound.fallback_chain.iter().any(|c| c.pool == TargetPool::Trae));
+        // 连注 3 次失败拿到 40s 冷却窗口（10/20/40 封顶），防止全量并行测试（含 Stronghold
+        // 派生与 SQLite 并发 IO）把 10s 单次窗口挤过导致偶发假失败（同 t39b 口径）
+        let wb_view = super::super::wb_route::WbView::wb(f.state.clone());
+        for _ in 0..3 {
+            super::super::wb_route::note_model_failure(&wb_view, "glm-5.3");
         }
+        let cooled = resolve_target(&f.state, "glm-5.3", &body, Some("wb-key"), false).unwrap();
+        assert_eq!(cooled.pool, TargetPool::Trae);
+        assert_eq!(cooled.fallback_from, Some(TargetPool::Buddy));
+        let locked = resolve_target(&f.state, "custom/glm-5.3", &body, Some("wb-key"), false).unwrap();
+        assert_eq!(locked.pool, TargetPool::Custom);
+        assert_eq!(locked.model, "glm-5.3");
+        assert!(locked.fallback_chain.is_empty());
     }
 
     // ---------- issue #90 修复③a：池前缀模型 id ----------

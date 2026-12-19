@@ -307,6 +307,7 @@ pub fn custom_stream_chat(
     proto: Protocol,
     key_id: String,
     guard: InflightGuard,
+    encoded: HashSet<String>,
 ) -> Response {
     let (tx, rx) = tokio::sync::mpsc::channel(64);
 
@@ -440,12 +441,11 @@ pub fn custom_stream_chat(
                     }
                     Ok(lines) => {
                         // 可中断行源：stream_forward_ex 停滞期间周期性检查客户端断连。
-                        // 自定义上游无 namespace 展平编码 → 空集合禁用编码名拆分（审查 F4）
                         // B1：迁 stream_forward_ex 四元组——failed_inline = 流内失败
                         // （response.failed / error 帧）已就地透传客户端，此时 error_info
                         // 恒 None，旧三元组仅凭 is_none() 会把流内失败误判成功
                         let (error_info, sent_any, failed_inline, up_usage) = wb_sse::stream_forward_ex(
-                            lines, &tx, proto, &chat_id, &model, &std::collections::HashSet::new(), None,
+                            lines, &tx, proto, &chat_id, &model, &encoded, None,
                         );
                         let duration_ms = start_ts.elapsed().as_millis() as u64;
                         // 记账成功口径（对齐 wb_route）：无流内错误且未流内失败
@@ -566,6 +566,7 @@ pub async fn custom_aggregate_chat(
     proto: Protocol,
     key_id: String,
     guard: InflightGuard,
+    encoded: HashSet<String>,
 ) -> Response {
     // 闭包 move 后外层协议转换仍需模型名，提前克隆
     let model_outer = model.clone();
@@ -758,23 +759,7 @@ pub async fn custom_aggregate_chat(
 
     match result {
         Ok(Ok(resp)) => {
-            let body = match proto {
-                Protocol::Anthropic => wb_sse::completion_to_anthropic(
-                    &resp,
-                    &format!("msg_{}", now_ts()),
-                    &model_outer,
-                    None,
-                ),
-                Protocol::OpenAiText => wb_sse::completion_to_text(&resp, &model_outer),
-                Protocol::Responses => super::wb_responses::completion_to_responses(
-                    &resp,
-                    &format!("resp_{}", now_ts()),
-                    &model_outer,
-                    // 自定义上游无 namespace 展平编码（Responses 分支为防御性兜底）
-                    &std::collections::HashSet::new(),
-                ),
-                Protocol::OpenAi => resp,
-            };
+            let body = super::routes::project_completion(proto, resp, &model_outer, &encoded);
             Response::builder()
                 .header("content-type", "application/json")
                 .body(Body::from(body.to_string()))
@@ -874,6 +859,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn responses_custom_rebuild_keeps_encoded_tools_and_selects_group_model() {
+        let request = json!({
+            "model":"custom/mock-model", "input":"hi", "stream":false,
+            "tools":[{"type":"namespace","name":"repo","tools":[{"type":"function","name":"read"}]}]
+        });
+        let core = super::super::wb_responses::responses_to_chat(&request).unwrap();
+        let upstream = cm("test", "https://custom.example.invalid");
+        let body = parse_body_once(&rebuild_body(&core, &upstream));
+        assert_eq!(body["model"], "mock-model");
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["tools"][0]["function"]["name"], "repo__read");
+    }
+
     /// 端到端轮换（§5.3 验收「一条 401 时请求自动落到另一条且客户端无感」）：
     /// 组 = [401 上游, 200 上游] → 客户端收到 200 与内容 "ok"；401 条目落 Auth 长窗；
     /// 200 条目熔断被清除且记会话粘上游
@@ -895,6 +894,7 @@ mod tests {
             Protocol::OpenAi,
             "kid".into(),
             state.inflight_guard(),
+            HashSet::new(),
         )
         .await;
 

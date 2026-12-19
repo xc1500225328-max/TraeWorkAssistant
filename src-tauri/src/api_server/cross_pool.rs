@@ -1,6 +1,6 @@
 //! F-81：流式执行期跨池移交。仅池内轮换耗尽且未发业务帧时进入。
 //! 候选链由调度一次生成，每次只传剩余后缀。guard 随流移交，下一池取号时
-//! 重绑账号，链耗尽时 Drop 释放。Responses 支持 Buddy 两档与 Trae，Custom 组内自冗余。
+//! 重绑账号，链耗尽时 Drop 释放。各协议共用五池移交链，Custom 组内自冗余。
 
 use super::dispatch::{PoolCandidate, TargetPool};
 use super::routes::Protocol;
@@ -67,18 +67,10 @@ impl StreamBody {
     }
 }
 
-/// 跳过不支持当前协议的候选，返回目标和严格缩短的剩余链。
-fn next_candidate(
-    next: &[PoolCandidate],
-    proto: Protocol,
-) -> Option<(&PoolCandidate, &[PoolCandidate])> {
-    next.iter().enumerate().find_map(|(i, cand)| {
-        let supported = match proto {
-            Protocol::Responses => cand.pool.supports_responses(),
-            _ => cand.pool != TargetPool::Custom,
-        };
-        supported.then(|| (cand, &next[i + 1..]))
-    })
+/// 所有协议均可移交给五个一等池。跳过 Custom，只传目标之后的后缀。
+fn next_candidate(next: &[PoolCandidate]) -> Option<(&PoolCandidate, &[PoolCandidate])> {
+    let i = next.iter().position(|cand| cand.pool != TargetPool::Custom)?;
+    Some((&next[i], &next[i + 1..]))
 }
 
 /// true 表示目标池已接管终态记账和发帧，发起方必须立即返回。
@@ -96,7 +88,7 @@ pub(super) fn continue_stream_on_next_pool(
     encoded: &std::collections::HashSet<String>,
     start_ts: std::time::Instant,
 ) -> bool {
-    let Some((cand, rest)) = next_candidate(next, proto) else {
+    let Some((cand, rest)) = next_candidate(next) else {
         return false;
     };
     if tx.is_closed() {
@@ -142,41 +134,31 @@ mod tests {
     }
 
     #[test]
-    fn responses_hands_off_from_trae_to_both_buddy_pools() {
+    fn responses_handoff_visits_all_five_pools_once_in_chain_order() {
         use TargetPool::*;
-        let chain = [Trae, Custom, Qoder, CodeArts, BuddyAi, Buddy].map(candidate);
-        let (target, rest) = next_candidate(&chain, Protocol::Responses).unwrap();
-        assert_eq!(target.pool, Trae);
-        let (target, rest) = next_candidate(rest, Protocol::Responses).unwrap();
-        assert_eq!(target.pool, BuddyAi);
-        let (target, rest) = next_candidate(rest, Protocol::Responses).unwrap();
-        assert_eq!(target.pool, Buddy);
-        assert!(rest.is_empty());
+        let chain = [Trae, Custom, Qoder, CodeArts, BuddyAi, Buddy, Custom].map(candidate);
+        let mut next = chain.as_slice();
+        for (pool, remaining) in [(Trae, 6), (Qoder, 4), (CodeArts, 3), (BuddyAi, 2), (Buddy, 1)] {
+            let (target, rest) = next_candidate(next).unwrap();
+            assert_eq!(target.pool, pool);
+            assert_eq!(rest.len(), remaining);
+            next = rest;
+        }
+        assert!(next_candidate(next).is_none());
+        assert!(next_candidate(&[]).is_none());
     }
 
     #[test]
-    fn responses_hands_off_to_trae_skipping_unsupported_pools() {
-        use TargetPool::*;
-        let chain = [Custom, Qoder, CodeArts, Trae].map(candidate);
-        assert!(next_candidate(&chain[..3], Protocol::Responses).is_none());
-        let (target, rest) = next_candidate(&chain, Protocol::Responses).unwrap();
-        assert_eq!(target.pool, Trae);
-        assert!(rest.is_empty());
-    }
-
-    #[test]
-    fn handoff_consumes_each_candidate_once() {
-        use TargetPool::*;
-        let chain = [Buddy, Custom, Trae, Qoder, CodeArts].map(candidate);
-        for proto in [Protocol::OpenAi, Protocol::Anthropic, Protocol::OpenAiText] {
-            let mut next = chain.as_slice();
-            for (pool, remaining) in [(Buddy, 4), (Trae, 2), (Qoder, 1), (CodeArts, 0)] {
-                let (target, rest) = next_candidate(next, proto).unwrap();
+    fn handoff_can_start_with_any_non_custom_pool() {
+        for pool in super::super::dispatch::POOL_FIXED_ORDER {
+            let chain = [TargetPool::Custom, pool].map(candidate);
+            if pool == TargetPool::Custom {
+                assert!(next_candidate(&chain).is_none());
+            } else {
+                let (target, rest) = next_candidate(&chain).unwrap();
                 assert_eq!(target.pool, pool);
-                assert_eq!(rest.len(), remaining);
-                next = rest;
+                assert!(rest.is_empty());
             }
-            assert!(next_candidate(next, proto).is_none());
         }
     }
 }
