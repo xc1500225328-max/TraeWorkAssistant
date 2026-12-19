@@ -1783,6 +1783,7 @@ fn bucket_name(b: UsageBucket) -> &'static str {
         UsageBucket::BuddyAi => "buddy-ai",
         UsageBucket::CodeArts => "codearts",
         UsageBucket::MiniMax => "minimax",
+        UsageBucket::Raccoon => "raccoon",
     }
 }
 
@@ -1795,6 +1796,7 @@ fn bucket_of(name: &str) -> Option<UsageBucket> {
         "buddy-ai" => Some(UsageBucket::BuddyAi),
         "codearts" => Some(UsageBucket::CodeArts),
         "minimax" => Some(UsageBucket::MiniMax),
+        "raccoon" => Some(UsageBucket::Raccoon),
         _ => None,
     }
 }
@@ -1808,6 +1810,7 @@ fn bucket_map_mut<'a>(f: &'a mut UsageFile, b: UsageBucket) -> &'a mut std::coll
         UsageBucket::BuddyAi => &mut f.buddy_ai_days,
         UsageBucket::CodeArts => &mut f.codearts_days,
         UsageBucket::MiniMax => &mut f.minimax_days,
+        UsageBucket::Raccoon => &mut f.raccoon_days,
     }
 }
 
@@ -1847,6 +1850,7 @@ pub fn api_usage_save(s: &Store, f: &UsageFile) -> Result<(), String> {
         (UsageBucket::BuddyAi, &f.buddy_ai_days),
         (UsageBucket::CodeArts, &f.codearts_days),
         (UsageBucket::MiniMax, &f.minimax_days),
+        (UsageBucket::Raccoon, &f.raccoon_days),
     ]
     .into_iter()
     .flat_map(|(b, map)| {

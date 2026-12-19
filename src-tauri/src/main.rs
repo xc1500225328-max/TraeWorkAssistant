@@ -732,6 +732,18 @@ fn main() {
             commands::minimax::minimax_models_sync,
             commands::minimax::minimax_pool_config_get,
             commands::minimax::minimax_pool_config_set,
+            // 商汤小浣熊（XiaoRaccoon）
+            commands::raccoon::raccoon_accounts_list,
+            commands::raccoon::raccoon_account_import,
+            commands::raccoon::raccoon_account_update,
+            commands::raccoon::raccoon_account_remove,
+            commands::raccoon::raccoon_account_heartbeat,
+            commands::raccoon::raccoon_credits_fetch,
+            commands::raccoon::raccoon_daily_status,
+            commands::raccoon::raccoon_models_list,
+            commands::raccoon::raccoon_models_sync,
+            commands::raccoon::raccoon_pool_config_get,
+            commands::raccoon::raccoon_pool_config_set,
             tasks::scheduler::scheduler_status,
         ])
         .setup(|app| {

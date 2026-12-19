@@ -274,6 +274,7 @@ pub fn unified_models_whitelisted(
 #[derive(Clone, Copy, Default)]
 pub struct ExtraPoolFlags {
     pub minimax: Option<(bool, bool)>,
+    pub raccoon: Option<(bool, bool)>,
 }
 
 pub fn unified_models_whitelisted_ex(
@@ -517,6 +518,7 @@ pub fn unified_models_all(
         TargetPool::Qoder => qoder.map_or(false, |(e, ok)| e && ok),
         TargetPool::CodeArts => codearts.map_or(false, |(e, ok)| e && ok),
         TargetPool::MiniMax => extra.minimax.map_or(false, |(e, ok)| e && ok),
+        TargetPool::Raccoon => extra.raccoon.map_or(false, |(e, ok)| e && ok),
     };
 
     let mut order: Vec<String> = Vec::new();
@@ -1075,6 +1077,57 @@ pub fn unified_models_all(
                                 pool: "minimax",
                                 rate: None,
                                 enabled: enabled_of(TargetPool::MiniMax),
+                                disabled: false,
+                            }],
+                            manual: false,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    // 源8：商汤小浣熊（对外标识 raccoon）
+    if extra.raccoon.is_some() {
+        for m in crate::tasks::raccoon_common::models_for_dir(data_dir) {
+            let canonical = canonical_id(&m.id);
+            if canonical.is_empty() {
+                continue;
+            }
+            let rctx = m.max_input_tokens.filter(|v| *v > 0);
+            let display = if m.name.trim().is_empty() {
+                m.id.clone()
+            } else {
+                m.name.clone()
+            };
+            match acc.get_mut(&canonical) {
+                Some(u) => {
+                    u.sources.push(UnifiedSource {
+                        pool: "raccoon",
+                        rate: m.multiplier,
+                        enabled: enabled_of(TargetPool::Raccoon),
+                        disabled: false,
+                    });
+                }
+                None => {
+                    order.push(canonical.clone());
+                    acc.insert(
+                        canonical,
+                        UnifiedModel {
+                            id: m.id.clone(),
+                            display,
+                            vendor: "商汤小浣熊".to_string(),
+                            region: None,
+                            rate: m.multiplier,
+                            efforts: Vec::new(),
+                            max_mode: false,
+                            context_length: rctx,
+                            max_tokens: None,
+                            supports_image: m.supports_images,
+                            sources: vec![UnifiedSource {
+                                pool: "raccoon",
+                                rate: m.multiplier,
+                                enabled: enabled_of(TargetPool::Raccoon),
                                 disabled: false,
                             }],
                             manual: false,

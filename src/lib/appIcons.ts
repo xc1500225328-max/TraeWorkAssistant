@@ -135,6 +135,7 @@ export const DEFAULT_APP_ICONS: Record<AppKey, string> = {
   qoder: 'Boxes',
   codearts: 'Code2',
   minimax: 'Zap',
+  raccoon: 'PawPrint',
   doubao: 'LayoutGrid',
   'buddy-ai': 'Globe',
 };

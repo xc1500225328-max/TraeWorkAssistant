@@ -1099,6 +1099,63 @@ impl ApiPool {
         }
     }
 
+    /// 商汤小浣熊账号池热重载：凭证保存在 Vault（jwt 槽位留空），
+    /// 排除 `needs_relogin` 或停用账号，避免把失效会话打进网关。
+    pub fn sync_from_raccoon(&self, accounts: &[crate::tasks::raccoon_common::RaccoonAccountView]) {
+        let mut entries = safe_lock(&self.entries);
+        let prev_estimates = take_estimates(&entries);
+        entries.clear();
+        for a in accounts {
+            if !a.enabled || a.needs_relogin {
+                continue;
+            }
+            entries.insert(
+                a.id.clone(),
+                PoolEntry {
+                    uid: a.id.clone(),
+                    name: a.name.clone(),
+                    jwt: String::new(),
+                    credits: a.credits_remaining,
+                    credits_expire_at: None,
+                    credits_fetched_at: a.credits_updated_at,
+                    disabled: false,
+                    err_count: 0,
+                    until: 0,
+                    reason: String::new(),
+                    device_id: a.device_id.clone(),
+                    machine_id: String::new(),
+                    hard_until: 0,
+                    last_used: 0,
+                    successes: 0,
+                    failures: 0,
+                    cb_trips: 0,
+                    domain: String::new(),
+                    enterprise_id: String::new(),
+                    global_region: false,
+                    refresh_invalid: false,
+                    reqs_since_snapshot: 0,
+                    cost_per_req: 0.0,
+                },
+            );
+        }
+        restore_estimates(&mut entries, &prev_estimates);
+        {
+            let mut inflight = safe_lock(&self.inflight);
+            inflight.retain(|uid, _| entries.contains_key(uid));
+        }
+        let baselines: Vec<(String, f64)> = entries
+            .values()
+            .filter_map(|e| e.credits.map(|c| (e.uid.clone(), c)))
+            .collect();
+        drop(entries);
+        {
+            let mut fair = safe_lock(&self.fair);
+            for (uid, c) in baselines {
+                fair.last_balance.insert(uid, c);
+            }
+        }
+    }
+
     /// 指定 uid 取号（T2.4 会话粘性）：账号 healthy 时返回其凭证，否则 None。
     /// `skip_credit_filters`：跳过积分维度过滤（issue #111 免费模型豁免，
     /// 仅 Qoder 免费模型取号路径传 true），见 [`selectable`]

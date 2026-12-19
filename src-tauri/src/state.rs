@@ -234,11 +234,22 @@ pub fn minimax_pool_lock_global() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// 商汤小浣熊进程内共享池锁（AppState 与网关路径共用同一把锁）。
+pub fn raccoon_pool_lock_global() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl AppState {
     /// MiniMax 在进程内共享独立池锁，覆盖手工构造的状态和后台克隆。
     /// 持锁期间仅访问本地元数据和 Vault，网络请求在临界区外执行。
     pub fn minimax_pool_lock(&self) -> std::sync::MutexGuard<'static, ()> {
         minimax_pool_lock_global()
+    }
+
+    /// 商汤小浣熊独立池锁（持锁期间仅访问本地元数据和 Vault）。
+    pub fn raccoon_pool_lock(&self) -> std::sync::MutexGuard<'static, ()> {
+        raccoon_pool_lock_global()
     }
 
     pub fn new() -> Result<Self, String> {

@@ -258,6 +258,7 @@ pub enum UsageBucket {
     BuddyAi,
     CodeArts,
     MiniMax,
+    Raccoon,
 }
 
 /// 用量数据根结构：日期 → 单日统计。
@@ -282,6 +283,9 @@ pub struct UsageFile {
     /// MiniMax Code 上游请求（minimax 独立池分账）
     #[serde(default)]
     pub minimax_days: HashMap<String, DayStats>,
+    /// 商汤小浣熊上游请求（raccoon 独立池分账）
+    #[serde(default)]
+    pub raccoon_days: HashMap<String, DayStats>,
 }
 
 impl UsageFile {
@@ -294,6 +298,7 @@ impl UsageFile {
             UsageBucket::BuddyAi => &mut self.buddy_ai_days,
             UsageBucket::CodeArts => &mut self.codearts_days,
             UsageBucket::MiniMax => &mut self.minimax_days,
+            UsageBucket::Raccoon => &mut self.raccoon_days,
         }
     }
 
@@ -307,6 +312,7 @@ impl UsageFile {
             UsageBucket::BuddyAi => &self.buddy_ai_days,
             UsageBucket::CodeArts => &self.codearts_days,
             UsageBucket::MiniMax => &self.minimax_days,
+            UsageBucket::Raccoon => &self.raccoon_days,
         };
         b.get(day)
     }
@@ -451,7 +457,7 @@ impl UsageFile {
     pub fn trim(&mut self, keep_days: i64) {
         let cutoff = chrono::Local::now().date_naive() - chrono::Duration::days(keep_days);
         let cutoff_str = cutoff.format("%Y-%m-%d").to_string();
-        for bucket in [&mut self.days, &mut self.wb_days, &mut self.custom_days, &mut self.qoder_days, &mut self.buddy_ai_days, &mut self.codearts_days, &mut self.minimax_days] {
+        for bucket in [&mut self.days, &mut self.wb_days, &mut self.custom_days, &mut self.qoder_days, &mut self.buddy_ai_days, &mut self.codearts_days, &mut self.minimax_days, &mut self.raccoon_days] {
             bucket.retain(|d, _| d.as_str() >= cutoff_str.as_str());
         }
     }
@@ -469,6 +475,7 @@ impl UsageFile {
             UsageBucket::BuddyAi => &self.buddy_ai_days,
             UsageBucket::CodeArts => &self.codearts_days,
             UsageBucket::MiniMax => &self.minimax_days,
+            UsageBucket::Raccoon => &self.raccoon_days,
         };
         // 窗口含今日：days=7 → 今日与此前 6 个日历天（字符串比较口径对齐 trim）
         let cutoff = (chrono::Local::now().date_naive()
@@ -569,6 +576,7 @@ pub fn save_day(data_dir: &Path, bucket: UsageBucket, day: &str, stats: &DayStat
         UsageBucket::BuddyAi => "buddy-ai",
         UsageBucket::CodeArts => "codearts",
         UsageBucket::MiniMax => "minimax",
+        UsageBucket::Raccoon => "raccoon",
     };
     crate::store::docs::api_usage_upsert_day(&crate::store::db(data_dir), b, day, &text).is_ok()
 }

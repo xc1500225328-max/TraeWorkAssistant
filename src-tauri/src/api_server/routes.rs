@@ -334,6 +334,13 @@ pub(crate) fn dispatch_error_response(
                 "minimax_upstream_disabled",
                 "invalid_request_error",
             ),
+            DispatchError::RaccoonDisabled => (
+                StatusCode::BAD_REQUEST,
+                "raccoon",
+                "该模型属商汤小浣熊上游，但小浣熊上游未启用（请在「商汤小浣熊 → API 服务」开启总开关）".to_string(),
+                "raccoon_upstream_disabled",
+                "invalid_request_error",
+            ),
             DispatchError::TraeDisabled => (
                 StatusCode::BAD_REQUEST,
                 "trae",
@@ -548,6 +555,7 @@ pub(crate) fn no_healthy_detail_with_model(
         TargetPool::Qoder => &state.qoder_pool,
         TargetPool::CodeArts => &state.codearts_pool,
         TargetPool::MiniMax => &state.minimax_pool,
+        TargetPool::Raccoon => &state.raccoon_pool,
         // custom 池无账号列表，无 healthier 账号枚举——直接按错误矩阵基准文案返回
         // （v3：组内全熔断 → NoHealthy(Custom) 走此处；前缀锁池即 503 单池语义）
         TargetPool::Custom => return "no healthy account available".to_string(),
@@ -595,6 +603,7 @@ pub(crate) fn no_healthy_detail_with_model(
             TargetPool::Qoder => " hint=Qoder 池内 0 账号：请检查 Qoder 池的分组/标签筛选与账号入池设置",
             TargetPool::CodeArts => " hint=CodeArts 池内 0 账号：请在「CodeArts 账号管理」录入 AK/SK 凭证并开启上游开关",
             TargetPool::MiniMax => " hint=MiniMax Code 池内 0 账号：请在「MiniMax Code → 账号管理」登录或导入凭证并开启上游开关",
+            TargetPool::Raccoon => " hint=商汤小浣熊池内 0 账号：请在「商汤小浣熊 → 账号管理」导入 xhx_token 并开启上游开关",
             // 防御性注释：Custom 池在本函数入口的 match 已 early-return（见上方
             // 「custom 池无账号列表」分支），此臂不可达；Rust match 穷尽匹配要求
             // 必须保留该臂，勿删
@@ -920,7 +929,9 @@ pub async fn healthz(State(state): State<Arc<ApiSharedState>>) -> Response {
     let codearts_ok = codearts_enabled && state.codearts_pool.has_selectable();
     let minimax_enabled = state.minimax_enabled.load(std::sync::atomic::Ordering::Relaxed);
     let minimax_ok = minimax_enabled && state.minimax_pool.has_selectable();
-    if solo_ok || wb_ok || qoder_ok || buddy_ai_ok || codearts_ok || minimax_ok {
+    let raccoon_enabled = state.raccoon_enabled.load(std::sync::atomic::Ordering::Relaxed);
+    let raccoon_ok = raccoon_enabled && state.raccoon_pool.has_selectable();
+    if solo_ok || wb_ok || qoder_ok || buddy_ai_ok || codearts_ok || minimax_ok || raccoon_ok {
         (
             StatusCode::OK,
             axum::Json(json!({
@@ -931,6 +942,7 @@ pub async fn healthz(State(state): State<Arc<ApiSharedState>>) -> Response {
                 "buddy_ai_available": buddy_ai_ok,
                 "codearts_available": codearts_ok,
                 "minimax_available": minimax_ok,
+                "raccoon_available": raccoon_ok,
             })),
         )
             .into_response()
@@ -1121,6 +1133,8 @@ pub async fn models(State(state): State<Arc<ApiSharedState>>) -> impl IntoRespon
     let codearts_ok = state.codearts_pool.has_selectable();
     let minimax_enabled = state.minimax_enabled.load(std::sync::atomic::Ordering::Relaxed);
     let minimax_ok = state.minimax_pool.has_selectable();
+    let raccoon_enabled = state.raccoon_enabled.load(std::sync::atomic::Ordering::Relaxed);
+    let raccoon_ok = state.raccoon_pool.has_selectable();
     // buddy-ai 源旗标（阶段 2 审查修复）：Intl 静态目录入统一目录（Intl 专属 id
     // 可被发现/加入白名单），徽章 = 开关 && 池健康
     let buddy_ai_enabled = state
@@ -1149,6 +1163,7 @@ pub async fn models(State(state): State<Arc<ApiSharedState>>) -> impl IntoRespon
             Some((codearts_enabled, codearts_ok)),
             unified_catalog::ExtraPoolFlags {
                 minimax: Some((minimax_enabled, minimax_ok)),
+                raccoon: Some((raccoon_enabled, raccoon_ok)),
             },
         )
     })
@@ -1920,6 +1935,9 @@ async fn dispatch_chat(
         TargetPool::MiniMax => super::minimax_route::minimax_aggregate_chat(
             state, body, route.model, stream, start_ts, proto, key_id, guard, encoded,
         ).await,
+        TargetPool::Raccoon => super::raccoon_route::raccoon_aggregate_chat(
+            state, body, route.model, stream, start_ts, proto, key_id, guard, encoded,
+        ).await,
         TargetPool::Custom => {
             // 调度已剥离 custom/ 锁池前缀。执行时重读启用组，组内自行轮换。
             let group = super::custom_models::find_enabled_all(&state.data_dir, &route.model);
@@ -2002,6 +2020,9 @@ fn dispatch_stream(
             state, body, cand.model, start_ts, proto, key_id, guard, encoded, fallback,
         ),
         TargetPool::MiniMax => super::minimax_route::minimax_stream_chat(
+            state, body, cand.model, start_ts, proto, key_id, guard, encoded, fallback,
+        ),
+        TargetPool::Raccoon => super::raccoon_route::raccoon_stream_chat(
             state, body, cand.model, start_ts, proto, key_id, guard, encoded, fallback,
         ),
         TargetPool::Custom => unreachable!("Custom 在 dispatch_chat 按上游组分派"),
@@ -4441,6 +4462,9 @@ mod tests {
             minimax_enabled: std::sync::atomic::AtomicBool::new(false),
             minimax_identity: None,
             minimax_refresh: None,
+            raccoon_pool: super::super::pool::ApiPool::new(),
+            raccoon_enabled: std::sync::atomic::AtomicBool::new(false),
+            raccoon_identity: None,
             trae_sticky: super::super::wb_sticky::StickyStore::default(),
             buddy_ai_sticky: super::super::wb_sticky::StickyStore::default(),
             buddy_ai_hedge_threshold_ms: std::sync::atomic::AtomicU64::new(0),

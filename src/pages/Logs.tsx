@@ -488,6 +488,8 @@ const RECENT_POOLS = [
   { v: 'buddy-ai', label: 'Buddy AI' },
   { v: 'qoder', label: 'Qoder' },
   { v: 'codearts', label: 'CodeArts' },
+  { v: 'minimax', label: 'MiniMax' },
+  { v: 'raccoon', label: '小浣熊' },
   { v: 'custom', label: '自定义' },
 ];
 const RECENT_RESULTS = [

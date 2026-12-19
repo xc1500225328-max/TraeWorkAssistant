@@ -23,6 +23,8 @@ const POOL_LABELS: Record<string, string> = {
   'buddy-ai': 'BuddyAI 国际',
   qoder: 'Qoder',
   codearts: 'CodeArts',
+  minimax: 'MiniMax',
+  raccoon: '小浣熊',
   custom: '自定义',
 };
 

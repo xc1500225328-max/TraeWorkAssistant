@@ -118,6 +118,9 @@ pub(super) fn continue_stream_on_next_pool(
         TargetPool::MiniMax => super::minimax_route::run_minimax_stream(
             shared, &body, &cand.model, proto, key_id, chat_id, tx, start_ts, guard, encoded, rest,
         ),
+        TargetPool::Raccoon => super::raccoon_route::run_raccoon_stream(
+            shared, &body, &cand.model, proto, key_id, chat_id, tx, start_ts, guard, encoded, rest,
+        ),
         TargetPool::Custom => unreachable!("Custom 不参与跨池移交"),
     }
     true
@@ -139,13 +142,17 @@ mod tests {
     #[test]
     fn responses_handoff_visits_all_first_class_pools_once_in_chain_order() {
         use TargetPool::*;
-        let chain = [Trae, Custom, Qoder, CodeArts, MiniMax, BuddyAi, Buddy, Custom].map(candidate);
+        let chain = [
+            Trae, Custom, Qoder, CodeArts, MiniMax, Raccoon, BuddyAi, Buddy, Custom,
+        ]
+        .map(candidate);
         let mut next = chain.as_slice();
         for (pool, remaining) in [
-            (Trae, 7),
-            (Qoder, 5),
-            (CodeArts, 4),
-            (MiniMax, 3),
+            (Trae, 8),
+            (Qoder, 6),
+            (CodeArts, 5),
+            (MiniMax, 4),
+            (Raccoon, 3),
             (BuddyAi, 2),
             (Buddy, 1),
         ] {

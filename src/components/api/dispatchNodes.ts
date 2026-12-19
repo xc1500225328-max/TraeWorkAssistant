@@ -1,7 +1,7 @@
 import type { DispatchNode, DispatchPolicy } from '../../types';
 
 export const DISPATCH_NODE_KEYS: readonly DispatchNode[] = [
-  'trae', 'buddy', 'buddy-ai', 'qoder', 'codearts', 'custom', 'auto',
+  'trae', 'buddy', 'buddy-ai', 'qoder', 'codearts', 'minimax', 'raccoon', 'custom', 'auto',
 ];
 
 export const DISPATCH_NODE_LABELS: Record<DispatchNode, string> = {
@@ -10,6 +10,8 @@ export const DISPATCH_NODE_LABELS: Record<DispatchNode, string> = {
   'buddy-ai': 'BuddyAI 国际池',
   qoder: 'Qoder 池',
   codearts: 'CodeArts 池',
+  minimax: 'MiniMax 池',
+  raccoon: '小浣熊池',
   custom: '自定义上游池',
   auto: 'auto 智能兜底',
 };

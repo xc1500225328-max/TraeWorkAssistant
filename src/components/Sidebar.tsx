@@ -19,6 +19,7 @@ import {
   Globe,
   Code2,
   Zap,
+  PawPrint,
 } from 'lucide-react';
 import { useAppStore } from '../store';
 import { cn } from '../lib/cn';
@@ -97,6 +98,14 @@ const MINIMAX_NAV: { key: ViewKey; label: string; icon: typeof Users }[] = [
   { key: 'minimax-api-service', label: '资源调度', icon: Server },
 ];
 
+/** 小浣熊（商汤 Raccoon）应用菜单（JWT/Cookie 导入 + 设备绑定/心跳 + 每日积分 + 网关资源调度） */
+const RACCOON_NAV: { key: ViewKey; label: string; icon: typeof Users }[] = [
+  { key: 'raccoon-overview', label: '概述', icon: LayoutDashboard },
+  { key: 'raccoon-accounts', label: '账号管理', icon: Users },
+  { key: 'raccoon-checkin', label: '每日积分', icon: PlayCircle },
+  { key: 'raccoon-api-service', label: '资源调度', icon: Server },
+];
+
 /** 应用切换 Tab：trae = 当前菜单；buddy = 批次1接入；qoder = F-80 接入；doubao = 接入中；
  *  buddy-ai = 国际版独立池（默认隐藏，系统设置-应用显示 opt-in） */
 export const APP_TABS: { key: AppKey; label: string; icon: typeof Users; disabled?: boolean; title?: string }[] = [
@@ -105,6 +114,7 @@ export const APP_TABS: { key: AppKey; label: string; icon: typeof Users; disable
   { key: 'qoder', label: 'Qoder', icon: Boxes, title: 'Qoder CN（Qoder CN IDE / Qoder CN / CLI）' },
   { key: 'codearts', label: 'CodeArts', icon: Code2, title: '华为云码道（国内站）' },
   { key: 'minimax', label: 'MiniMax', icon: Zap, title: 'MiniMax Code（CN/EN 设备码 + 签到 + 网关池）' },
+  { key: 'raccoon', label: '小浣熊', icon: PawPrint, title: '商汤小浣熊（JWT/Cookie 入池 + 设备绑定 + 网关池）' },
   { key: 'doubao', label: '豆包', icon: LayoutGrid },
   { key: 'buddy-ai', label: 'BuddyAI', icon: Globe, title: 'Buddy 国际版（buddy-ai 独立池）' },
 ];
@@ -165,6 +175,8 @@ export default function Sidebar({
       ? CODEARTS_NAV
       : activeApp === 'minimax'
       ? MINIMAX_NAV
+      : activeApp === 'raccoon'
+      ? RACCOON_NAV
       : activeApp === 'buddy-ai'
       ? BUDDYAI_NAV
       : NAV;

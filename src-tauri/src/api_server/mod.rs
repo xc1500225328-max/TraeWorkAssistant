@@ -3,6 +3,7 @@ pub mod api_logger;
 pub mod auth;
 pub mod codearts_route;
 pub mod minimax_route;
+pub mod raccoon_route;
 pub mod config_cache;
 pub mod context_window;
 pub mod custom_lb;
@@ -232,6 +233,15 @@ pub struct ApiSharedState {
     pub minimax_refresh: Option<
         Arc<dyn Fn(&str, &str) -> Result<crate::tasks::minimax_common::MiniMaxCreds, String> + Send + Sync>,
     >,
+    // ── 商汤小浣熊（XiaoRaccoon）上游（OpenAI SSE 网关；xhx_token + 设备头）──
+    /// 小浣熊独立账号池（凭证保存在 Vault，池内 jwt 槽位留空）
+    pub raccoon_pool: ApiPool,
+    /// 小浣熊上游总开关（与 `raccoon_pool_config` KV 同步）
+    pub raccoon_enabled: std::sync::atomic::AtomicBool,
+    /// 小浣熊凭证解析回调（按账号 id 解析 xhx_token 与客户端派生 device_id）
+    pub raccoon_identity: Option<
+        Arc<dyn Fn(&str) -> Result<crate::tasks::raccoon_common::RaccoonCreds, String> + Send + Sync>,
+    >,
     // ── Buddy 国际版（buddy-ai）独立池（§3.4 隔离清单）─────────────────────
     /// buddy-ai 上游账号池：与 wb 池并列的独立池实例（§3.1 硬约束 1：禁止混居；
     /// 阶段 1 仅注册 + healthz selectable，dispatch 接线在阶段 2）
@@ -329,6 +339,9 @@ pub(crate) fn test_shared_state(data_dir: std::path::PathBuf) -> ApiSharedState 
         minimax_enabled: std::sync::atomic::AtomicBool::new(false),
         minimax_identity: None,
         minimax_refresh: None,
+        raccoon_pool: pool::ApiPool::new(),
+        raccoon_enabled: std::sync::atomic::AtomicBool::new(false),
+        raccoon_identity: None,
         trae_sticky: wb_sticky::StickyStore::default(),
         buddy_ai_pool: pool::ApiPool::new(),
         buddy_ai_enabled: std::sync::atomic::AtomicBool::new(false),
@@ -1295,6 +1308,9 @@ mod inflight_tests {
             minimax_enabled: std::sync::atomic::AtomicBool::new(false),
             minimax_identity: None,
             minimax_refresh: None,
+            raccoon_pool: pool::ApiPool::new(),
+            raccoon_enabled: std::sync::atomic::AtomicBool::new(false),
+            raccoon_identity: None,
             trae_sticky: wb_sticky::StickyStore::default(),
             buddy_ai_sticky: wb_sticky::StickyStore::default(),
             buddy_ai_hedge_threshold_ms: std::sync::atomic::AtomicU64::new(0),

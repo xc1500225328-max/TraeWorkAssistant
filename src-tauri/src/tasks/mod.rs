@@ -39,6 +39,7 @@ pub mod qoder_oauth;
 pub mod qoder_refresh;
 pub mod qoder_sign;
 pub mod qoder_upstream;
+pub mod raccoon_common;
 pub mod random_checkin;
 pub mod scheduler;
 pub mod trae_checkin;

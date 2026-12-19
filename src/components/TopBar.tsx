@@ -610,7 +610,7 @@ export default function TopBar() {
         <BuddyTopBar />
       ) : activeApp === 'qoder' ? (
         <QoderTopBar />
-      ) : activeApp === 'codearts' || activeApp === 'minimax' ? (
+      ) : activeApp === 'codearts' || activeApp === 'minimax' || activeApp === 'raccoon' ? (
         <CodeArtsTopBar />
       ) : activeApp === 'buddy-ai' ? (
         <BuddyAiTopBar />

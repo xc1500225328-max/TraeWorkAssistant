@@ -16,6 +16,7 @@ describe('getOrderedApps', () => {
       'qoder',
       'codearts',
       'minimax',
+      'raccoon',
       'doubao',
       'buddy-ai',
     ]);
@@ -29,6 +30,7 @@ describe('getOrderedApps', () => {
       'qoder',
       'codearts',
       'minimax',
+      'raccoon',
       'buddy-ai',
     ]);
   });
@@ -41,6 +43,7 @@ describe('getOrderedApps', () => {
       'buddy',
       'codearts',
       'minimax',
+      'raccoon',
       'buddy-ai',
     ]);
   });
@@ -52,6 +55,7 @@ describe('getOrderedApps', () => {
       'qoder',
       'codearts',
       'minimax',
+      'raccoon',
       'doubao',
       'buddy-ai',
     ]);
@@ -65,6 +69,7 @@ describe('getOrderedApps', () => {
       'qoder',
       'codearts',
       'minimax',
+      'raccoon',
       'buddy-ai',
     ]);
   });

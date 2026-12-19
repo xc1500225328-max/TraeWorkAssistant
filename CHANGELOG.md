@@ -6,6 +6,25 @@
 
 ---
 
+## [Unreleased] · 新增 MiniMax Code 与商汤小浣熊（XiaoRaccoon）两个完整一等平台
+
+### 新功能
+
+- **MiniMax Code 一等平台（`minimax`）**：
+  - 左侧边栏默认可见，提供总览 / 账号管理 / 每日签到 / API 服务四页完整 UI。
+  - 支持 CN（国内）/ EN（国际）双区 OAuth2 Device Flow + PKCE S256 浏览器授权登录、手工 Token 导入、Refresh Token 自动轮转回写 Vault。
+  - 支持每日签到（`signin/claim` + MD5 归属签名头）、积分账本明细（`credit/details` + `get_membership_info` 兜底）与模型目录同步。
+  - 接入统一网关一等池 `TargetPool::MiniMax`：将内部 OpenAI 请求转为 Anthropic Messages 上游并自动为 `MiniMax-M3 / M3.1-Flash / M4` 注入 `thinking: {"type":"adaptive"}`，通过 `AnthropicToOpenAiReader` 全量覆盖 `/v1/chat/completions`、`/v1/messages`、`/v1/responses` 及跨池移交，支持 401 自动续期重试。
+- **商汤小浣熊（XiaoRaccoon）一等平台（`raccoon`）**：
+  - 左侧边栏默认可见，提供总览 / 账号管理 / 每日状态 / API 服务四页完整 UI。
+  - 支持 `xhx_token`（纯 JWT / JSON / 浏览器 Cookie 串）宽容导入，稳定派生 56 字符 `device_id`（严守上游 64 字符上限）。
+  - 安全设备绑定与心跳：仅在 `unbound` 状态加锁重查后执行一次 `devices_current_bind`；对 `suspicious` / `device_session_mismatch` 绝不重复绑定以防永久锁号；严格区分客户端派生设备 ID（聊天）与服务端分配 `bound_device_id`（心跳）。
+  - 支持四池余额与 `income` 流水逐笔到期阶梯展开、模型目录同步，以及合规只读每日积分状态检查（不触碰/绕过阿里云滑块，提供一键打开官网手动领取入口）。
+  - 接入统一网关一等池 `TargetPool::Raccoon`：自动归一 `developer` 角色、携带完整 `x-client-*` 设备头、`ModelEchoCheckReader` 拦截静默模型回落，全量覆盖三协议与跨池移交。
+- **调度中心与日志筛选扩展**：统一模型目录、调度策略中心节点链（`DispatchNode`）、接口配置徽章、网关帮助与请求日志筛选均补齐 `MiniMax` 与 `小浣熊` 池支持。
+
+---
+
 ## [3.10.0] · 2026-12-19 · `/v1/responses` 全六池统一调度 + F-81 二期全池跨池回退 + 自维护开发隔离与发布闭环
 
 ### 新功能

@@ -89,7 +89,7 @@ describe('dispatchNodes（nodes 链纯函数）', () => {
     expect(addNode(nodes, 'auto')).toEqual([...nodes]);
     expect(removeNode(nodes, 1)).toEqual(['trae', 'qoder']);
     expect(removeNode(nodes, 8)).toEqual([...nodes]);
-    expect(availableNodes(nodes)).toEqual(['buddy', 'buddy-ai', 'codearts', 'custom']);
+    expect(availableNodes(nodes)).toEqual(['buddy', 'buddy-ai', 'codearts', 'minimax', 'raccoon', 'custom']);
   });
 
   it('dropNode 上半插前、下半插后，与拖拽指示线一致', () => {

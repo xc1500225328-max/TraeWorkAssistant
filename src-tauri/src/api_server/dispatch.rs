@@ -37,13 +37,14 @@ pub fn default_priority() -> Vec<String> {
 /// 顺序，杜绝两处字面量漂移（unified_catalog 曾按 sources 插入序回退，buddy-ai
 /// 被插在 trae 之前与默认候选序不一致）。默认 priority 下尾部补全结果
 /// [buddy, trae, qoder, buddy-ai, codearts, custom]；custom 保持尾部兜底位。
-pub const POOL_FIXED_ORDER: [TargetPool; 7] = [
+pub const POOL_FIXED_ORDER: [TargetPool; 8] = [
     TargetPool::Buddy,
     TargetPool::Trae,
     TargetPool::Qoder,
     TargetPool::BuddyAi,
     TargetPool::CodeArts,
     TargetPool::MiniMax,
+    TargetPool::Raccoon,
     TargetPool::Custom,
 ];
 
@@ -70,6 +71,9 @@ pub enum TargetPool {
     /// MiniMax Code 上游（Anthropic Messages 协议，OAuth2 Device Flow 凭证，
     /// 开关默认关，在「MiniMax Code → API 服务」显式开启）
     MiniMax,
+    /// 商汤小浣熊上游（OpenAI SSE 协议，xhx_token 凭证 + 稳定派生设备头，
+    /// 开关默认关，在「商汤小浣熊 → API 服务」显式开启）
+    Raccoon,
 }
 
 impl TargetPool {
@@ -82,6 +86,7 @@ impl TargetPool {
             TargetPool::Qoder => "qoder",
             TargetPool::CodeArts => "codearts",
             TargetPool::MiniMax => "minimax",
+            TargetPool::Raccoon => "raccoon",
         }
     }
 
@@ -93,6 +98,7 @@ impl TargetPool {
             "qoder" => Some(TargetPool::Qoder),
             "codearts" => Some(TargetPool::CodeArts),
             "minimax" => Some(TargetPool::MiniMax),
+            "raccoon" => Some(TargetPool::Raccoon),
             // v3 拍板：custom 转正——前缀锁池（custom/xxx）与 per_model/priority
             // 写入 "custom" 随 parse 打通自然生效
             "custom" => Some(TargetPool::Custom),
@@ -269,6 +275,8 @@ pub enum DispatchError {
     CodeArtsDisabled,
     /// 仅 MiniMax 源模型且 minimax_enabled=false
     MiniMaxDisabled,
+    /// 仅小浣熊源模型且 raccoon_enabled=false
+    RaccoonDisabled,
     /// 仅 Trae 源模型且 trae_enabled=false（同族镜像；Trae 开关默认开，
     /// 关闭属用户显式动作，与"池耗尽 503"区分开）
     TraeDisabled,
@@ -398,6 +406,8 @@ struct ModelSources {
     codearts: Option<String>,
     /// MiniMax Code 源：MiniMax 目录命中（Some(上游模型 id)）
     minimax: Option<String>,
+    /// 商汤小浣熊源：小浣熊目录命中（Some(上游模型 id)）
+    raccoon: Option<String>,
     /// custom 上游组（P1::find_enabled_all 结果，空 = 无 custom 源；v3 第四源：
     /// 与 buddy/trae/qoder 并列参与源集合判定与 fallback 管线，组内选路/熔断
     /// 由 custom_lb 在执行路径自理，pool_health 仅判「任一上游未熔断」）
@@ -412,6 +422,7 @@ struct PoolFlags {
     buddy_ai: bool,
     codearts: bool,
     minimax: bool,
+    raccoon: bool,
 }
 
 impl ModelSources {
@@ -441,6 +452,9 @@ impl ModelSources {
         if self.minimax.is_some() && f.minimax {
             n += 1;
         }
+        if self.raccoon.is_some() && f.raccoon {
+            n += 1;
+        }
         if !self.custom.is_empty() {
             n += 1;
         }
@@ -460,6 +474,7 @@ impl ModelSources {
             TargetPool::Qoder => self.qoder.is_some(),
             TargetPool::CodeArts => self.codearts.is_some(),
             TargetPool::MiniMax => self.minimax.is_some(),
+            TargetPool::Raccoon => self.raccoon.is_some(),
             TargetPool::Custom => !self.custom.is_empty(),
         }
     }
@@ -477,6 +492,7 @@ impl ModelSources {
             TargetPool::Qoder => self.qoder.is_some() && f.qoder,
             TargetPool::CodeArts => self.codearts.is_some() && f.codearts,
             TargetPool::MiniMax => self.minimax.is_some() && f.minimax,
+            TargetPool::Raccoon => self.raccoon.is_some() && f.raccoon,
             TargetPool::Custom => !self.custom.is_empty(),
         }
     }
@@ -545,6 +561,8 @@ fn bind_pool_order(b: &str) -> Vec<TargetPool> {
         vec![TargetPool::CodeArts, TargetPool::Buddy, TargetPool::Trae]
     } else if b == "minimax" {
         vec![TargetPool::MiniMax, TargetPool::Buddy, TargetPool::Trae]
+    } else if b == "raccoon" {
+        vec![TargetPool::Raccoon, TargetPool::Buddy, TargetPool::Trae]
     } else {
         vec![TargetPool::Buddy, TargetPool::Trae]
     }
@@ -873,11 +891,12 @@ pub fn resolve_target(
     // 再查 codearts_catalog::resolve；此处只做源存在性与归一化 id 判定）
     let codearts_hit = crate::tasks::codearts_catalog::resolve(model).map(|(_, id)| id);
     let minimax_hit = crate::tasks::minimax_common::resolve_model(&state.data_dir, model).map(|m| m.id);
+    let raccoon_hit = crate::tasks::raccoon_common::resolve_model(&state.data_dir, model).map(|m| m.id);
     let trae_final = if buddy_hit.is_none() {
         if in_trae(model) {
             // 整名命中：真模型名透传，不做任何后缀剥离
             (model.to_string(), None, false)
-        } else if qoder_hit.is_some() || codearts_hit.is_some() || minimax_hit.is_some() {
+        } else if qoder_hit.is_some() || codearts_hit.is_some() || minimax_hit.is_some() || raccoon_hit.is_some() {
             // Qoder / CodeArts 目录命中且整名未命中 Trae 列表：跳过后缀剥离，整名保留
             // （剥离只服务 WB/Trae 侧机制，此处剥离会把其专属模型改写为
             // 基名误路由 Trae）
@@ -925,6 +944,7 @@ pub fn resolve_target(
             && qoder_hit.is_none()
             && codearts_hit.is_none()
             && minimax_hit.is_none()
+            && raccoon_hit.is_none()
             && custom.is_empty())
             || trae_list.iter().any(|m| canonical_id(&m.id) == canonical));
     let sources = ModelSources {
@@ -936,6 +956,7 @@ pub fn resolve_target(
         qoder: qoder_hit,
         codearts: codearts_hit,
         minimax: minimax_hit,
+        raccoon: raccoon_hit,
         custom,
     };
 
@@ -952,6 +973,9 @@ pub fn resolve_target(
     let minimax_enabled = state
         .minimax_enabled
         .load(std::sync::atomic::Ordering::Relaxed);
+    let raccoon_enabled = state
+        .raccoon_enabled
+        .load(std::sync::atomic::Ordering::Relaxed);
     let flags = PoolFlags {
         trae: trae_enabled,
         wb: wb_enabled,
@@ -959,6 +983,7 @@ pub fn resolve_target(
         buddy_ai: buddy_ai_enabled,
         codearts: codearts_enabled,
         minimax: minimax_enabled,
+        raccoon: raccoon_enabled,
     };
     if sources.buddy.is_some()
         && !sources.trae
@@ -967,45 +992,61 @@ pub fn resolve_target(
         && !(sources.qoder.is_some() && qoder_enabled)
         && !(sources.codearts.is_some() && codearts_enabled)
         && !(sources.minimax.is_some() && minimax_enabled)
+        && !(sources.raccoon.is_some() && raccoon_enabled)
         && sources.custom.is_empty()
     {
         return Err(DispatchError::WbDisabled);
     }
     if sources.qoder.is_some()
-        && !sources.trae
-        && sources.buddy.is_none()
+        && !(sources.trae && trae_enabled)
+        && !(sources.buddy.is_some() && (wb_enabled || sources.available(TargetPool::BuddyAi, flags)))
         && !qoder_enabled
-        && sources.codearts.is_none()
-        && sources.minimax.is_none()
+        && !(sources.codearts.is_some() && codearts_enabled)
+        && !(sources.minimax.is_some() && minimax_enabled)
+        && !(sources.raccoon.is_some() && raccoon_enabled)
         && sources.custom.is_empty()
     {
         return Err(DispatchError::QoderDisabled);
     }
     if sources.codearts.is_some()
-        && !sources.trae
-        && sources.buddy.is_none()
-        && sources.qoder.is_none()
+        && !(sources.trae && trae_enabled)
+        && !(sources.buddy.is_some() && (wb_enabled || sources.available(TargetPool::BuddyAi, flags)))
+        && !(sources.qoder.is_some() && qoder_enabled)
         && !codearts_enabled
-        && sources.minimax.is_none()
+        && !(sources.minimax.is_some() && minimax_enabled)
+        && !(sources.raccoon.is_some() && raccoon_enabled)
         && sources.custom.is_empty()
     {
         return Err(DispatchError::CodeArtsDisabled);
     }
     if sources.minimax.is_some()
-        && !sources.trae
-        && sources.buddy.is_none()
-        && sources.qoder.is_none()
-        && sources.codearts.is_none()
+        && !(sources.trae && trae_enabled)
+        && !(sources.buddy.is_some() && (wb_enabled || sources.available(TargetPool::BuddyAi, flags)))
+        && !(sources.qoder.is_some() && qoder_enabled)
+        && !(sources.codearts.is_some() && codearts_enabled)
         && !minimax_enabled
+        && !(sources.raccoon.is_some() && raccoon_enabled)
         && sources.custom.is_empty()
     {
         return Err(DispatchError::MiniMaxDisabled);
     }
+    if sources.raccoon.is_some()
+        && !(sources.trae && trae_enabled)
+        && !(sources.buddy.is_some() && (wb_enabled || sources.available(TargetPool::BuddyAi, flags)))
+        && !(sources.qoder.is_some() && qoder_enabled)
+        && !(sources.codearts.is_some() && codearts_enabled)
+        && !(sources.minimax.is_some() && minimax_enabled)
+        && !raccoon_enabled
+        && sources.custom.is_empty()
+    {
+        return Err(DispatchError::RaccoonDisabled);
+    }
     if sources.trae
-        && sources.buddy.is_none()
-        && sources.qoder.is_none()
-        && sources.codearts.is_none()
-        && sources.minimax.is_none()
+        && !(sources.buddy.is_some() && (wb_enabled || sources.available(TargetPool::BuddyAi, flags)))
+        && !(sources.qoder.is_some() && qoder_enabled)
+        && !(sources.codearts.is_some() && codearts_enabled)
+        && !(sources.minimax.is_some() && minimax_enabled)
+        && !(sources.raccoon.is_some() && raccoon_enabled)
         && !trae_enabled
         && sources.custom.is_empty()
     {
@@ -1422,6 +1463,12 @@ fn smart_pool_order(
     let qoder_stats = state.qoder_pool.stats();
     let codearts_stats = state.codearts_pool.stats();
     let minimax_stats = state.minimax_pool.stats();
+    let raccoon_stats = state.raccoon_pool.stats();
+    let raccoon_rate = sources
+        .raccoon
+        .as_deref()
+        .and_then(|id| crate::tasks::raccoon_common::resolve_model(&state.data_dir, id))
+        .and_then(|m| m.multiplier);
     // 倍率数据源：Buddy = wb 目录原始值（0 = 免费）；Trae = 官网同步声明值（None = 未声明）；
     // Qoder = 目录 credits 文本解析（"x0.1 credits" → 0.1）。
     // 各列表均为内存缓存，热路径零磁盘读
@@ -1479,6 +1526,7 @@ fn smart_pool_order(
             TargetPool::Qoder => (qoder_stats, qoder_rate),
             TargetPool::CodeArts => (codearts_stats, codearts_rate),
             TargetPool::MiniMax => (minimax_stats, None),
+            TargetPool::Raccoon => (raccoon_stats, raccoon_rate),
             // custom：到期 = i64::MAX 后置、倍率 = 组内最小 rate 正常参与、
             // 积分和 = f64::MIN（-total = f64::MAX，第三键后置）
             TargetPool::Custom => ((None, f64::MIN), custom_rate),
@@ -1643,6 +1691,12 @@ fn pool_health(
             }
             Ok(())
         }
+        TargetPool::Raccoon => {
+            if !state.raccoon_pool.has_selectable_in(allowed, true) {
+                return Err(FallbackReason::NoHealthyAccount);
+            }
+            Ok(())
+        }
         // v3：custom 上游组健康判定——任一上游「未熔断且在 Key 白名单内」即可候选
         // （M-2 预检感知白名单，与 custom_lb::pick_upstream 执行侧同口径：白名单
         // 排除组内全部健康条目时判不健康走 fallback，避免执行侧 pick_next 返回
@@ -1692,6 +1746,7 @@ fn final_model_for(pool: TargetPool, sources: &ModelSources, request_model: &str
         // CodeArts：目录归一化 model_id（执行路径据此 resolve 请求素材）
         TargetPool::CodeArts => sources.codearts.clone().unwrap_or_default(),
         TargetPool::MiniMax => sources.minimax.clone().unwrap_or_default(),
+        TargetPool::Raccoon => sources.raccoon.clone().unwrap_or_default(),
         TargetPool::Custom => request_model.to_string(),
     }
 }
@@ -1705,7 +1760,7 @@ fn effort_for(pool: TargetPool, sources: &ModelSources) -> Option<String> {
         TargetPool::Qoder => None,
         // CodeArts：思考档位由执行路径按请求体注入（上游兼容 OpenAI reasoning_effort）
         TargetPool::CodeArts => None,
-        TargetPool::MiniMax => None,
+        TargetPool::MiniMax | TargetPool::Raccoon => None,
         TargetPool::Custom => None,
     }
 }
@@ -1720,7 +1775,8 @@ fn max_mode_for(pool: TargetPool, sources: &ModelSources) -> bool {
         | TargetPool::Custom
         | TargetPool::Qoder
         | TargetPool::CodeArts
-        | TargetPool::MiniMax => false,
+        | TargetPool::MiniMax
+        | TargetPool::Raccoon => false,
     }
 }
 
@@ -1755,7 +1811,7 @@ fn pool_sticky_ttl_secs(state: &ApiSharedState, pool: TargetPool) -> u64 {
         TargetPool::BuddyAi => &state.buddy_ai_pool_sticky_ttl_secs,
         TargetPool::Qoder => &state.qoder_pool_sticky_ttl_secs,
         TargetPool::CodeArts => &state.codearts_pool_sticky_ttl_secs,
-        TargetPool::MiniMax => &state.trae_pool_sticky_ttl_secs,
+        TargetPool::MiniMax | TargetPool::Raccoon => &state.trae_pool_sticky_ttl_secs,
     };
     cell.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -1905,6 +1961,9 @@ mod tests {
             minimax_enabled: AtomicBool::new(false),
             minimax_identity: None,
             minimax_refresh: None,
+            raccoon_pool: super::super::pool::ApiPool::new(),
+            raccoon_enabled: AtomicBool::new(false),
+            raccoon_identity: None,
             listen_host: std::sync::Mutex::new("127.0.0.1".to_string()),
             custom_upstream_sticky: std::sync::Mutex::new(std::collections::HashMap::new()),
             custom_lb_counters: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -2089,6 +2148,7 @@ mod tests {
             qoder: Some("m".into()),
             codearts: Some("m".into()),
             minimax: Some("m".into()),
+            raccoon: Some("m".into()),
             custom: vec![],
         };
         let all_on = PoolFlags {
@@ -2098,6 +2158,7 @@ mod tests {
             buddy_ai: true,
             codearts: true,
             minimax: true,
+            raccoon: true,
         };
         for pool in POOL_FIXED_ORDER {
             assert_eq!(sources.available(pool, all_on), pool != TargetPool::Custom);
@@ -3003,6 +3064,7 @@ mod tests {
             qoder: Some("qmodel".into()),
             codearts: None,
             minimax: None,
+            raccoon: None,
             custom: Vec::new(),
         };
         let reason = pool_health(&f.state, TargetPool::Qoder, &sources, true, None)
@@ -3044,6 +3106,7 @@ mod tests {
             qoder: None,
             codearts: Some("camodel".into()),
             minimax: None,
+            raccoon: None,
             custom: Vec::new(),
         };
         let reason = pool_health(&f.state, TargetPool::CodeArts, &sources, true, None)
@@ -4017,6 +4080,7 @@ mod tests {
             qoder: None,
             codearts: None,
             minimax: None,
+            raccoon: None,
             custom: Vec::new(),
         };
         let sources = mk_sources("kimi");
@@ -4371,6 +4435,7 @@ mod tests {
             qoder: None,
             codearts: Some("deepseek-v4.1-flash".into()),
             minimax: None,
+            raccoon: None,
             custom: Vec::new(),
         };
         // 初始：池健康
@@ -4404,6 +4469,7 @@ mod tests {
             qoder: None,
             codearts: Some("deepseek-v4.1-flash".into()),
             minimax: None,
+            raccoon: None,
             custom: Vec::new(),
         };
         let reason = pool_health(&f.state, TargetPool::CodeArts, &sources, true, None)
@@ -4438,6 +4504,45 @@ mod tests {
         let res = f.resolve("minimax-m4").expect("开启后应路由到 MiniMax 池");
         assert_eq!(res.pool, TargetPool::MiniMax);
         assert_eq!(res.model, "MiniMax-M4");
+    }
+
+    #[test]
+    fn t50_raccoon_dispatch_disabled_and_enabled() {
+        let f = fixture(&[], None, None);
+        crate::store::db(&f.dir)
+            .kv_set(
+                "raccoon_models",
+                &vec![crate::tasks::raccoon_common::RaccoonModelInfo {
+                    id: "SenseChat-Pro".into(),
+                    name: "SenseChat Pro".into(),
+                    category: "旗舰".into(),
+                    multiplier: Some(0.0),
+                    max_input_tokens: Some(128000),
+                    supports_images: Some(true),
+                    supports_tool_call: Some(true),
+                }],
+            )
+            .unwrap();
+        let err = f.resolve("SenseChat-Pro").unwrap_err();
+        assert_eq!(err, DispatchError::RaccoonDisabled);
+
+        f.state
+            .raccoon_enabled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        f.state
+            .raccoon_pool
+            .sync_from_raccoon(&[crate::tasks::raccoon_common::RaccoonAccountView {
+                id: "rc-1".into(),
+                name: "rc-main".into(),
+                uid: "u1".into(),
+                device_id: crate::tasks::raccoon_common::derive_device_id("u1"),
+                enabled: true,
+                needs_relogin: false,
+                ..Default::default()
+            }]);
+        let res = f.resolve("sensechat-pro").expect("开启后应路由到小浣熊池");
+        assert_eq!(res.pool, TargetPool::Raccoon);
+        assert_eq!(res.model, "SenseChat-Pro");
     }
 
     /// 仅 Qoder 源模型（MiniMax-M3.1-Flash 为 Qoder 目录独有；Sonus 已按产品决策

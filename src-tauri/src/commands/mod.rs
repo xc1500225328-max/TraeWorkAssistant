@@ -15,6 +15,7 @@ pub mod process;
 pub mod profile;
 pub mod proxy;
 pub mod qoder;
+pub mod raccoon;
 pub mod shared_groups;
 pub mod switch;
 pub mod tags;

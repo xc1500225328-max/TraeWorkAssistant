@@ -253,6 +253,7 @@ pub fn parse_bind_pool(s: &str) -> Option<&'static str> {
         "qoder" => Some("qoder"),
         "codearts" => Some("codearts"),
         "minimax" => Some("minimax"),
+        "raccoon" => Some("raccoon"),
         "custom" => Some("custom"),
         _ => None,
     }

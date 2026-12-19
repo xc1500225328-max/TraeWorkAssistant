@@ -29,7 +29,9 @@ import type {
   CustomModel,
   DispatchNode,
   DispatchPolicy,
+  MiniMaxPoolConfig,
   QoderAccountView,
+  RaccoonPoolConfig,
   TagView,
   WorkBuddyAccountView,
 } from '../../types';
@@ -294,6 +296,8 @@ function DispatchCenterCard({
   const [saving, setSaving] = useState(false);
   const [newModel, setNewModel] = useState('');
   const [reserveDraft, setReserveDraft] = useState<string | null>(null);
+  const [minimaxCfg, setMinimaxCfg] = useState<MiniMaxPoolConfig | null>(null);
+  const [raccoonCfg, setRaccoonCfg] = useState<RaccoonPoolConfig | null>(null);
   const saveSeqRef = useRef(0);
 
   useEffect(() => {
@@ -310,6 +314,8 @@ function DispatchCenterCard({
         toast('error', message);
       }
     });
+    api.minimax.poolConfigGet().then((v) => { if (active) setMinimaxCfg(v); }).catch(() => {});
+    api.raccoon.poolConfigGet().then((v) => { if (active) setRaccoonCfg(v); }).catch(() => {});
     return () => { active = false; };
   }, [reloadSeq, toast]);
 
@@ -368,17 +374,29 @@ function DispatchCenterCard({
   const unknownHealth = (name: string): NodeHealth => ({
     label: '状态未知', detail: `状态未知：${name}加载失败，点击上方「重试加载状态」`, tone: 'slate',
   });
+  const extraPoolHealth = (label: string, cfg: MiniMaxPoolConfig | RaccoonPoolConfig | null): NodeHealth => {
+    if (!cfg) return { label: '状态未知', detail: `${label} 池状态未加载`, tone: 'slate' };
+    if (!cfg.enabled) return { label: '未启用', detail: `${label} 上游开关已关闭，请在对应「API 服务」页开启`, tone: 'slate' };
+    if (cfg.enabled_account_count === 0) return { label: '无可用账号', detail: `${label} 池内暂无可用账号（总计 ${cfg.account_count} 个）`, tone: 'amber' };
+    return {
+      label: `可用 ${cfg.enabled_account_count} 账号`,
+      detail: `${label} 已开启：可用账号 ${cfg.enabled_account_count}/${cfg.account_count}，目录模型 ${cfg.model_count} 个`,
+      tone: 'green',
+    };
+  };
   const health: Record<DispatchNode, NodeHealth> = {
     trae: failed('Trae 账号') || failed('资源池') ? unknownHealth('Trae 账号') : poolNodeHealth(snapshotMetrics.dispatchHealth.trae, pool?.trae_enabled ?? true, 'pool'),
     buddy: failed('Buddy 账号') || failed('资源池') ? unknownHealth('Buddy 账号') : poolNodeHealth(snapshotMetrics.dispatchHealth.buddy, snapshotMetrics.buddyEnabled, 'pool'),
     'buddy-ai': failed('BuddyAI 国际账号') || failed('资源池') ? unknownHealth('BuddyAI 国际账号') : poolNodeHealth(snapshotMetrics.dispatchHealth.buddyAi, snapshotMetrics.buddyAiEnabled, 'pool'),
     qoder: failed('Qoder 账号') || failed('资源池') ? unknownHealth('Qoder 账号') : poolNodeHealth(snapshotMetrics.dispatchHealth.qoder, snapshotMetrics.qoderEnabled, 'pool'),
     codearts: failed('CodeArts 账号') || failed('资源池') ? unknownHealth('CodeArts 账号') : poolNodeHealth(snapshotMetrics.dispatchHealth.codearts, snapshotMetrics.codeartsEnabled, 'pool'),
+    minimax: extraPoolHealth('MiniMax Code', minimaxCfg),
+    raccoon: extraPoolHealth('商汤小浣熊', raccoonCfg),
     custom: failed('自定义模型') ? unknownHealth('自定义模型') : poolNodeHealth(snapshotMetrics.dispatchHealth.trae, snapshotMetrics.customEnabledCount > 0, 'custom', snapshotMetrics.customEnabledCount),
     auto: { label: 'auto 智能兜底', detail: '对其余可用池智能兜底：积分先到期优先 → 免费 / 倍率小优先 → 剩余积分多优先。', tone: 'slate' },
   };
   if (healthLoading) {
-    for (const node of ['trae', 'buddy', 'buddy-ai', 'qoder', 'codearts', 'custom'] as const) {
+    for (const node of ['trae', 'buddy', 'buddy-ai', 'qoder', 'codearts', 'minimax', 'raccoon', 'custom'] as const) {
       health[node] = { label: '状态加载中', detail: '状态加载中：等待账号与积分快照', tone: 'slate' };
     }
   }

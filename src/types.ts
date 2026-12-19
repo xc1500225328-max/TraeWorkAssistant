@@ -47,10 +47,15 @@ export type ViewKey =
   | 'minimax-overview'
   | 'minimax-accounts'
   | 'minimax-checkin'
-  | 'minimax-api-service';
+  | 'minimax-api-service'
+  // 小浣熊（商汤 Raccoon）应用页面（一等平台：JWT/Cookie 导入 + 设备绑定/心跳 + 每日积分状态 + 网关资源调度）
+  | 'raccoon-overview'
+  | 'raccoon-accounts'
+  | 'raccoon-checkin'
+  | 'raccoon-api-service';
 
-/** 侧边栏应用切换（左下角 Tab）：Trae / Buddy / Qoder / CodeArts / MiniMax / 豆包 / BuddyAI */
-export type AppKey = 'trae' | 'buddy' | 'qoder' | 'codearts' | 'minimax' | 'doubao' | 'buddy-ai';
+/** 侧边栏应用切换（左下角 Tab）：Trae / Buddy / Qoder / CodeArts / MiniMax / 小浣熊 / 豆包 / BuddyAI */
+export type AppKey = 'trae' | 'buddy' | 'qoder' | 'codearts' | 'minimax' | 'raccoon' | 'doubao' | 'buddy-ai';
 
 /** 各应用的默认落地页 */
 export const APP_HOME_VIEW: Record<AppKey, ViewKey> = {
@@ -59,6 +64,7 @@ export const APP_HOME_VIEW: Record<AppKey, ViewKey> = {
   qoder: 'qoder-overview',
   codearts: 'codearts-overview',
   minimax: 'minimax-overview',
+  raccoon: 'raccoon-overview',
   doubao: 'doubao-overview',
   'buddy-ai': 'buddyai-overview',
 };
@@ -838,6 +844,90 @@ export interface MiniMaxPoolConfig {
   model_count: number;
 }
 
+// ==================== 小浣熊（商汤 Raccoon）一等平台 DTO ====================
+
+export interface RaccoonAccountView {
+  id: string;
+  name: string;
+  uid: string;
+  nickname: string;
+  expires_at: number;
+  device_id: string;
+  bound_device_id: string;
+  device_bind_state: string;
+  trusted: boolean;
+  needs_relogin: boolean;
+  credits_remaining: number | null;
+  daily_points: number | null;
+  monthly_points: number | null;
+  reward_points: number | null;
+  recharge_points: number | null;
+  credits_updated_at: number | null;
+  last_heartbeat_at: string | null;
+  last_daily_status: string | null;
+  enabled: boolean;
+  note: string;
+  created_at: string;
+}
+
+export interface RaccoonHealthResult {
+  id: string;
+  name: string;
+  device_bind_state: string;
+  trusted: boolean;
+  needs_relogin: boolean;
+  bound_device_id: string;
+  message: string;
+}
+
+export interface RaccoonCreditPackage {
+  name: string;
+  total: number;
+  used: number;
+  end: number | null;
+}
+
+export interface RaccoonCreditSnapshot {
+  id: string;
+  name: string;
+  remaining: number;
+  total: number;
+  daily_points: number;
+  monthly_points: number;
+  reward_points: number;
+  recharge_points: number;
+  cycle_end: number | null;
+  packages: RaccoonCreditPackage[];
+  error: string | null;
+  updated_at: number;
+}
+
+export interface RaccoonDailyStatus {
+  id: string;
+  name: string;
+  status: 'claimed' | 'claimable' | 'unknown' | 'relogin' | 'error' | string;
+  points: number | null;
+  message: string;
+  checked_at: string;
+}
+
+export interface RaccoonModelInfo {
+  id: string;
+  name: string;
+  category: string;
+  multiplier: number | null;
+  max_input_tokens: number | null;
+  supports_images: boolean | null;
+  supports_tool_call: boolean | null;
+}
+
+export interface RaccoonPoolConfig {
+  enabled: boolean;
+  account_count: number;
+  enabled_account_count: number;
+  model_count: number;
+}
+
 /** 网关外的设备代理日志（与 api_logger 无关） */
 export interface ProxyLogEntry {
   id: string;
@@ -872,7 +962,7 @@ export interface ApiServiceStatus {
  *  disabled 为 L1 显式静态禁用（issue #145 渠道内单模型开关，meta.enabled=false），
  *  与运行时 enabled 徽章不同构：disabled 源不参与调度且不对外发布） */
 export interface UnifiedModelSource {
-  pool: 'trae' | 'buddy' | 'buddy-ai' | 'qoder' | 'custom' | 'codearts';
+  pool: 'trae' | 'buddy' | 'buddy-ai' | 'qoder' | 'custom' | 'codearts' | 'minimax' | 'raccoon';
   rate: number | null;
   enabled: boolean;
   /** L1 显式禁用（issue #145）：true = 该源被管理端单模型开关停用 */
@@ -901,8 +991,17 @@ export interface UnifiedModel {
   sources: UnifiedModelSource[];
 }
 
-/** 调度节点：六个资源池 + 原位智能兜底节点。 */
-export type DispatchNode = 'trae' | 'buddy' | 'buddy-ai' | 'qoder' | 'codearts' | 'custom' | 'auto';
+/** 调度节点：八个资源池 + 原位智能兜底节点。 */
+export type DispatchNode =
+  | 'trae'
+  | 'buddy'
+  | 'buddy-ai'
+  | 'qoder'
+  | 'codearts'
+  | 'minimax'
+  | 'raccoon'
+  | 'custom'
+  | 'auto';
 
 /** 池间调度策略（data/dispatch_policy.json；dispatch_policy_get/set）。
  *  strategy / priority / fallback 是旧字段，仅由后端兼容读取；前端只编辑 nodes。 */

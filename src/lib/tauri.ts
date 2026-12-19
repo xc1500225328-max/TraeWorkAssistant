@@ -76,6 +76,12 @@ import type {
   MiniMaxCreditSnapshot,
   MiniMaxModelInfo,
   MiniMaxPoolConfig,
+  RaccoonAccountView,
+  RaccoonHealthResult,
+  RaccoonCreditSnapshot,
+  RaccoonDailyStatus,
+  RaccoonModelInfo,
+  RaccoonPoolConfig,
   PoolStatus,
   ProfileInfo,
   ProxyLogListResult,
@@ -1455,6 +1461,29 @@ export const api = {
       invoke<MiniMaxPoolConfig>('minimax_pool_config_set', { enabled }),
     onCheckinProgress: async (cb: (line: string) => void): Promise<UnlistenFn> =>
       listen<string>('minimax-checkin-progress', (ev) => cb(ev.payload)),
+  },
+  raccoon: {
+    accountsList: () => invoke<RaccoonAccountView[]>('raccoon_accounts_list'),
+    accountImport: (p: { raw: string; name?: string | null; note?: string | null }) =>
+      invoke<RaccoonAccountView>('raccoon_account_import', p),
+    accountUpdate: (p: {
+      id: string;
+      name?: string | null;
+      note?: string | null;
+      enabled?: boolean | null;
+    }) => invoke<RaccoonAccountView>('raccoon_account_update', p),
+    accountRemove: (id: string) => invoke<void>('raccoon_account_remove', { id }),
+    accountHeartbeat: (id: string) =>
+      invoke<RaccoonHealthResult>('raccoon_account_heartbeat', { id }),
+    creditsFetch: (id?: string | null) =>
+      invoke<RaccoonCreditSnapshot[]>('raccoon_credits_fetch', { id: id ?? null }),
+    dailyStatus: (id?: string | null) =>
+      invoke<RaccoonDailyStatus[]>('raccoon_daily_status', { id: id ?? null }),
+    modelsList: () => invoke<RaccoonModelInfo[]>('raccoon_models_list'),
+    modelsSync: () => invoke<RaccoonModelInfo[]>('raccoon_models_sync'),
+    poolConfigGet: () => invoke<RaccoonPoolConfig>('raccoon_pool_config_get'),
+    poolConfigSet: (enabled: boolean) =>
+      invoke<RaccoonPoolConfig>('raccoon_pool_config_set', { enabled }),
   },
 };
 
