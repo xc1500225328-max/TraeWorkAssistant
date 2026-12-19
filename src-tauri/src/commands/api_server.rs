@@ -2592,6 +2592,26 @@ pub fn codearts_pool_status(runtime: State<'_, Mutex<Option<ApiServerRuntime>>>)
     }
 }
 
+/// MiniMax Code 池实时状态（供 API Keys 调度配置候选使用）；服务未运行时返回空数组
+#[tauri::command(async)]
+pub fn minimax_pool_status(runtime: State<'_, Mutex<Option<ApiServerRuntime>>>) -> Vec<PoolStatus> {
+    let guard = safe_lock(&runtime);
+    match guard.as_ref() {
+        Some(rt) => rt.shared.minimax_pool.status_list(),
+        None => vec![],
+    }
+}
+
+/// 商汤小浣熊池实时状态（供 API Keys 调度配置候选使用）；服务未运行时返回空数组
+#[tauri::command(async)]
+pub fn raccoon_pool_status(runtime: State<'_, Mutex<Option<ApiServerRuntime>>>) -> Vec<PoolStatus> {
+    let guard = safe_lock(&runtime);
+    match guard.as_ref() {
+        Some(rt) => rt.shared.raccoon_pool.status_list(),
+        None => vec![],
+    }
+}
+
 /// 手动同步 CodeArts 模型目录（资源调度页「立即同步」按钮；与 scheduler/CLI 同款）。
 #[tauri::command]
 pub async fn codearts_catalog_sync(state: State<'_, AppState>) -> Result<usize, String> {
@@ -3265,6 +3285,28 @@ pub fn api_codearts_usage_stats(state: State<'_, AppState>, days: Option<u32>) -
         &state.data_dir,
         days,
         crate::api_server::usage::UsageBucket::CodeArts,
+    )
+}
+
+/// 查询最近 N 天的 MiniMax Code 上游用量统计（minimax_days 桶）
+#[tauri::command]
+pub fn api_minimax_usage_stats(state: State<'_, AppState>, days: Option<u32>) -> Vec<crate::api_server::usage::UsageDayView> {
+    let days = days.unwrap_or(14).clamp(1, 90);
+    crate::api_server::usage::query_recent_in(
+        &state.data_dir,
+        days,
+        crate::api_server::usage::UsageBucket::MiniMax,
+    )
+}
+
+/// 查询最近 N 天的商汤小浣熊上游用量统计（raccoon_days 桶）
+#[tauri::command]
+pub fn api_raccoon_usage_stats(state: State<'_, AppState>, days: Option<u32>) -> Vec<crate::api_server::usage::UsageDayView> {
+    let days = days.unwrap_or(14).clamp(1, 90);
+    crate::api_server::usage::query_recent_in(
+        &state.data_dir,
+        days,
+        crate::api_server::usage::UsageBucket::Raccoon,
     )
 }
 

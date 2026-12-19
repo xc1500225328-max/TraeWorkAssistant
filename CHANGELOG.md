@@ -6,6 +6,16 @@
 
 ---
 
+## [3.11.1] · 2026-12-19 · 补齐 API Keys 调度配置、资源总览与用量统计中的 MiniMax / 小浣熊全套入口
+
+### 修复加强
+
+- **API Keys「调度配置」补齐 MiniMax 与小浣熊池**：新建 Key 资源池绑定与「调度配置」弹框（3×3 网格布局）新增 `MiniMax 池` 与 `小浣熊池` 绑定项、上游未启用警告徽标，以及池内/全局混合白名单与专一账号候选（含服务未启动时的账号列表兜底）。
+- **资源总览与用量统计补齐**：API 管理「资源总览」新增 `MiniMax 池` 与 `商汤小浣熊池` 摘要卡片；「用量统计」新增 `MiniMax` / `小浣熊` 筛选桶并接入 8 桶聚合（后端新增 `minimax_pool_status`、`raccoon_pool_status`、`api_minimax_usage_stats`、`api_raccoon_usage_stats`）。
+- **应用排序白名单补齐**：`models::is_valid_app_key` 放行 `minimax` 与 `raccoon`，确保侧边栏排序与显隐设置持久化生效。
+
+---
+
 ## [3.11.0] · 2026-12-19 · 新增 MiniMax Code 与商汤小浣熊（XiaoRaccoon）两个完整一等平台
 
 ### 新功能

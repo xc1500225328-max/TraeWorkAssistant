@@ -29,8 +29,10 @@ import type {
   CustomModel,
   DispatchNode,
   DispatchPolicy,
+  MiniMaxAccountView,
   MiniMaxPoolConfig,
   QoderAccountView,
+  RaccoonAccountView,
   RaccoonPoolConfig,
   TagView,
   WorkBuddyAccountView,
@@ -512,6 +514,10 @@ export default function ResourceSummary() {
   const [qoderAccounts, setQoderAccounts] = useState<QoderAccountView[]>([]);
   const [buddyAiAccounts, setBuddyAiAccounts] = useState<BuddyAiAccountView[]>([]);
   const [codeartsAccounts, setCodeartsAccounts] = useState<CodeartsAccountView[]>([]);
+  const [minimaxAccounts, setMinimaxAccounts] = useState<MiniMaxAccountView[]>([]);
+  const [minimaxCfg, setMinimaxCfg] = useState<MiniMaxPoolConfig | null>(null);
+  const [raccoonAccounts, setRaccoonAccounts] = useState<RaccoonAccountView[]>([]);
+  const [raccoonCfg, setRaccoonCfg] = useState<RaccoonPoolConfig | null>(null);
   const [tags, setTags] = useState<TagView[]>([]);
   const [customModels, setCustomModels] = useState<CustomModel[]>([]);
   const [loadErrors, setLoadErrors] = useState<string[]>([]);
@@ -527,6 +533,10 @@ export default function ResourceSummary() {
       ['Qoder 账号', api.qoder.accountsList(), setQoderAccounts as (value: never) => void],
       ['BuddyAI 国际账号', api.buddyai.accountsList(), setBuddyAiAccounts as (value: never) => void],
       ['CodeArts 账号', api.codearts.accountsList(), setCodeartsAccounts as (value: never) => void],
+      ['MiniMax 账号', api.minimax.accountsList(), setMinimaxAccounts as (value: never) => void],
+      ['MiniMax 配置', api.minimax.poolConfigGet(), setMinimaxCfg as (value: never) => void],
+      ['小浣熊账号', api.raccoon.accountsList(), setRaccoonAccounts as (value: never) => void],
+      ['小浣熊配置', api.raccoon.poolConfigGet(), setRaccoonCfg as (value: never) => void],
       ['标签', api.tags.list(), setTags as (value: never) => void],
       ['自定义模型', api.apiServer.customModelsList(), setCustomModels as (value: never) => void],
     ];
@@ -762,6 +772,72 @@ export default function ResourceSummary() {
         <p className="mt-3 border-t border-slate-100 pt-2 text-[11px] text-slate-400 dark:border-zinc-800 dark:text-zinc-500">
           <Layers size={11} className="mr-1 inline" />
           详情（上游开关 / 模型目录 / 账号清单）见 CodeArts「资源调度」页
+        </p>
+      </div>
+      )}
+
+      {/* MiniMax Code 资源池摘要 */}
+      {isPoolVisible(settings, 'minimax') && (
+      <div className="card p-4">
+        <div className="mb-3 flex items-center gap-2">
+          <Layers size={16} className="text-amber-500" />
+          <span className="text-sm font-medium text-slate-800 dark:text-zinc-100">MiniMax 池</span>
+          <Badge tone={minimaxCfg?.enabled ? 'green' : 'slate'}>
+            {minimaxCfg?.enabled ? '上游已启用' : '上游未启用'}
+          </Badge>
+        </div>
+        <div className="space-y-1.5">
+          <Row label="池内可用账号" value={minimaxCfg?.enabled_account_count ?? 0} />
+          <Row
+            label="可用积分"
+            value={
+              <span className="font-semibold text-amber-600 dark:text-amber-400">
+                {minimaxAccounts.some((a) => a.credits_remaining != null)
+                  ? fmtCredits(minimaxAccounts.reduce((s, a) => s + (a.credits_remaining ?? 0), 0))
+                  : '未知'}
+              </span>
+            }
+          />
+          <Row label="账号总数" value={minimaxAccounts.length} />
+          <Row label="目录模型数" value={minimaxCfg?.model_count ?? 0} />
+          <Row label="上游协议" value="Anthropic Messages（三协议互通）" />
+        </div>
+        <p className="mt-3 border-t border-slate-100 pt-2 text-[11px] text-slate-400 dark:border-zinc-800 dark:text-zinc-500">
+          <Layers size={11} className="mr-1 inline" />
+          详情（上游开关 / 模型目录 / 账号清单）见 MiniMax Code「资源调度」页
+        </p>
+      </div>
+      )}
+
+      {/* 商汤小浣熊资源池摘要 */}
+      {isPoolVisible(settings, 'raccoon') && (
+      <div className="card p-4">
+        <div className="mb-3 flex items-center gap-2">
+          <Layers size={16} className="text-emerald-500" />
+          <span className="text-sm font-medium text-slate-800 dark:text-zinc-100">商汤小浣熊池</span>
+          <Badge tone={raccoonCfg?.enabled ? 'green' : 'slate'}>
+            {raccoonCfg?.enabled ? '上游已启用' : '上游未启用'}
+          </Badge>
+        </div>
+        <div className="space-y-1.5">
+          <Row label="池内可用账号" value={raccoonCfg?.enabled_account_count ?? 0} />
+          <Row
+            label="可用积分"
+            value={
+              <span className="font-semibold text-amber-600 dark:text-amber-400">
+                {raccoonAccounts.some((a) => a.credits_remaining != null)
+                  ? fmtCredits(raccoonAccounts.reduce((s, a) => s + (a.credits_remaining ?? 0), 0))
+                  : '未知'}
+              </span>
+            }
+          />
+          <Row label="账号总数" value={raccoonAccounts.length} />
+          <Row label="目录模型数" value={raccoonCfg?.model_count ?? 0} />
+          <Row label="上游协议" value="OpenAI SSE（含设备头与模型回显校验）" />
+        </div>
+        <p className="mt-3 border-t border-slate-100 pt-2 text-[11px] text-slate-400 dark:border-zinc-800 dark:text-zinc-500">
+          <Layers size={11} className="mr-1 inline" />
+          详情（上游开关 / 模型目录 / 账号清单）见 小浣熊「资源调度」页
         </p>
       </div>
       )}

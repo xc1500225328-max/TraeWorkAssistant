@@ -1184,6 +1184,10 @@ export const api = {
     buddyAiPoolStatus: () => invoke<PoolStatus[]>('buddy_ai_pool_status'),
     /** CodeArts（华为云码道）池实时状态 */
     codeArtsPoolStatus: () => invoke<PoolStatus[]>('codearts_pool_status'),
+    /** MiniMax Code 池实时状态 */
+    minimaxPoolStatus: () => invoke<PoolStatus[]>('minimax_pool_status'),
+    /** 商汤小浣熊池实时状态 */
+    raccoonPoolStatus: () => invoke<PoolStatus[]>('raccoon_pool_status'),
     /** 手动同步 Qoder 模型目录（复用每日调度任务入口；返回采纳模型数） */
     qoderCatalogSync: () => invoke<number>('qoder_catalog_sync'),
     /** 手动同步 CodeArts 模型目录（复用每日调度任务入口；返回采纳模型数） */
@@ -1290,6 +1294,12 @@ export const api = {
     // CodeArts 上游用量统计
     codeArtsUsageStats: (days?: number) =>
       invoke<UsageDayView[]>('api_codearts_usage_stats', { days: days ?? null }),
+    // MiniMax Code 上游用量统计
+    minimaxUsageStats: (days?: number) =>
+      invoke<UsageDayView[]>('api_minimax_usage_stats', { days: days ?? null }),
+    // 商汤小浣熊上游用量统计
+    raccoonUsageStats: (days?: number) =>
+      invoke<UsageDayView[]>('api_raccoon_usage_stats', { days: days ?? null }),
     // 自定义模型列表（custom_models.json，OpenAI 兼容上游直通）
     customModelsList: () => invoke<CustomModel[]>('custom_models_list'),
     // 保存自定义模型（upsert：id 空 = 新增；返回保存后的完整列表）

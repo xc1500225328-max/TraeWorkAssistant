@@ -36,7 +36,16 @@ import type {
 } from '../../types';
 
 /** 资源池筛选（§5.2：全部/Trae/Buddy/BuddyAI 国际/Qoder/自定义模型） */
-export type PoolFilter = 'all' | 'trae' | 'buddy' | 'buddy-ai' | 'qoder' | 'codearts' | 'custom';
+export type PoolFilter =
+  | 'all'
+  | 'trae'
+  | 'buddy'
+  | 'buddy-ai'
+  | 'qoder'
+  | 'codearts'
+  | 'minimax'
+  | 'raccoon'
+  | 'custom';
 
 const FILTER_LABELS: Record<PoolFilter, string> = {
   all: '全部',
@@ -45,6 +54,8 @@ const FILTER_LABELS: Record<PoolFilter, string> = {
   'buddy-ai': 'BuddyAI',
   qoder: 'Qoder',
   codearts: 'CodeArts',
+  minimax: 'MiniMax',
+  raccoon: '小浣熊',
   custom: '自定义',
 };
 
@@ -191,6 +202,8 @@ export default function UsageStatsPanel() {
   const [customUsage, setCustomUsage] = useState<UsageDayView[]>([]);
   const [qoderUsage, setQoderUsage] = useState<UsageDayView[]>([]);
   const [codeartsUsage, setCodeartsUsage] = useState<UsageDayView[]>([]);
+  const [minimaxUsage, setMinimaxUsage] = useState<UsageDayView[]>([]);
+  const [raccoonUsage, setRaccoonUsage] = useState<UsageDayView[]>([]);
   const [loading, setLoading] = useState(false);
   // 审查修复（L30）：快速切换 7/14/30 天时并发 load 的旧响应可能晚于新响应到达，
   // 用序号门控：响应到达时仅当仍是最新一次发起才 setState，防止旧数据覆盖新结果
@@ -200,13 +213,15 @@ export default function UsageStatsPanel() {
     const seq = ++loadSeqRef.current;
     setLoading(true);
     try {
-      const [trae, buddy, buddyAi, custom, qoder, codearts] = await Promise.all([
+      const [trae, buddy, buddyAi, custom, qoder, codearts, minimax, raccoon] = await Promise.all([
         api.apiServer.usageStats(d).catch(() => [] as UsageDayView[]),
         api.apiServer.wbUsageStats(d).catch(() => [] as UsageDayView[]),
         api.apiServer.buddyAiUsageStats(d).catch(() => [] as UsageDayView[]),
         api.apiServer.customUsageStats(d).catch(() => [] as UsageDayView[]),
         api.apiServer.qoderUsageStats(d).catch(() => [] as UsageDayView[]),
         api.apiServer.codeArtsUsageStats(d).catch(() => [] as UsageDayView[]),
+        api.apiServer.minimaxUsageStats(d).catch(() => [] as UsageDayView[]),
+        api.apiServer.raccoonUsageStats(d).catch(() => [] as UsageDayView[]),
       ]);
       if (seq !== loadSeqRef.current) return;
       setTraeUsage(trae);
@@ -215,6 +230,8 @@ export default function UsageStatsPanel() {
       setCustomUsage(custom);
       setQoderUsage(qoder);
       setCodeartsUsage(codearts);
+      setMinimaxUsage(minimax);
+      setRaccoonUsage(raccoon);
     } finally {
       if (seq === loadSeqRef.current) setLoading(false);
     }
@@ -237,9 +254,30 @@ export default function UsageStatsPanel() {
     if (effFilter === 'buddy-ai') return buddyAiUsage;
     if (effFilter === 'qoder') return qoderUsage;
     if (effFilter === 'codearts') return codeartsUsage;
+    if (effFilter === 'minimax') return minimaxUsage;
+    if (effFilter === 'raccoon') return raccoonUsage;
     if (effFilter === 'custom') return customUsage;
-    return mergeBuckets(traeUsage, buddyUsage, buddyAiUsage, qoderUsage, codeartsUsage, customUsage);
-  }, [effFilter, traeUsage, buddyUsage, buddyAiUsage, qoderUsage, codeartsUsage, customUsage]);
+    return mergeBuckets(
+      traeUsage,
+      buddyUsage,
+      buddyAiUsage,
+      qoderUsage,
+      codeartsUsage,
+      minimaxUsage,
+      raccoonUsage,
+      customUsage,
+    );
+  }, [
+    effFilter,
+    traeUsage,
+    buddyUsage,
+    buddyAiUsage,
+    qoderUsage,
+    codeartsUsage,
+    minimaxUsage,
+    raccoonUsage,
+    customUsage,
+  ]);
 
   // ---- Custom 池会话明细（issue #149 P2）：仅 effFilter==='custom' 时加载 ----
   const [sessData, setSessData] = useState<UsageSessionsResult | null>(null);
@@ -416,7 +454,7 @@ export default function UsageStatsPanel() {
   const visibleFilters = (Object.keys(FILTER_LABELS) as PoolFilter[]).filter(
     (f) => f === 'all' || f === 'custom' || isPoolVisible(settings, f),
   );
-  const poolHintLabels = (['trae', 'buddy', 'buddy-ai', 'qoder', 'codearts'] as const)
+  const poolHintLabels = (['trae', 'buddy', 'buddy-ai', 'qoder', 'codearts', 'minimax', 'raccoon'] as const)
     .filter((f) => isPoolVisible(settings, f))
     .map((f) => FILTER_LABELS[f]);
   const filterHint =

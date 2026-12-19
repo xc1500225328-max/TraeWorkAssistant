@@ -1174,6 +1174,8 @@ mod tests {
         assert_eq!(split_pool_tagged("Trae:t1"), (Some("trae"), "t1"));
         assert_eq!(split_pool_tagged("buddy:b1"), (Some("buddy"), "b1"));
         assert_eq!(split_pool_tagged("qoder:q1"), (Some("qoder"), "q1"));
+        assert_eq!(split_pool_tagged("minimax:mm-1"), (Some("minimax"), "mm-1"));
+        assert_eq!(split_pool_tagged("raccoon:rc-1"), (Some("raccoon"), "rc-1"));
         // 裸 uid / 非法前缀（"openai:x" 中 openai 非法 → 整串视为裸 uid）
         assert_eq!(split_pool_tagged("t1"), (None, "t1"));
         assert_eq!(split_pool_tagged("openai:x"), (None, "openai:x"));

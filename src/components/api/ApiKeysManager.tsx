@@ -17,19 +17,29 @@ import type { ApiKeyEntry, CustomModel, GroupView, PoolStatus, TagView, UsageDay
 
 /** issue #30 混合白名单：候选账号平台标记；custom = 自定义上游池（issue #269：
  *  候选条目为自定义上游 cm.id，非账号 uid——后端 custom_lb 按 cm.id 过滤白名单） */
-type CandidatePool = 'trae' | 'buddy' | 'buddy-ai' | 'qoder' | 'codearts' | 'custom';
+type CandidatePool =
+  | 'trae'
+  | 'buddy'
+  | 'buddy-ai'
+  | 'qoder'
+  | 'codearts'
+  | 'minimax'
+  | 'raccoon'
+  | 'custom';
 /** 调度配置候选：上游账号 + 所属池标记 */
 interface PoolCandidate extends PoolStatus {
   pool: CandidatePool;
 }
 
 /** 池标记 → 徽标/文案映射（候选列表与专一/限定上游文案共用） */
-const POOL_TAG: Record<CandidatePool, { label: string; tone: 'blue' | 'green' | 'violet' | 'cyan' }> = {
+const POOL_TAG: Record<CandidatePool, { label: string; tone: 'blue' | 'green' | 'violet' | 'cyan' | 'amber' }> = {
   trae: { label: 'Trae', tone: 'blue' },
   buddy: { label: 'Buddy', tone: 'green' },
   'buddy-ai': { label: 'BuddyAI', tone: 'cyan' },
   qoder: { label: 'Qoder', tone: 'violet' },
   codearts: { label: 'CodeArts', tone: 'cyan' },
+  minimax: { label: 'MiniMax', tone: 'amber' },
+  raccoon: { label: '小浣熊', tone: 'green' },
   custom: { label: '自定义', tone: 'blue' },
 };
 /** 绑定池 → 展示文案（空串由调用方处理为跨池文案） */
@@ -44,9 +54,13 @@ const bindPoolLabel = (p: string) =>
           ? 'Qoder 池'
           : p === 'codearts'
             ? 'CodeArts 池'
-            : p === 'custom'
-              ? '自定义上游池'
-              : 'Trae/Buddy/Qoder/BuddyAI/CodeArts/自定义';
+            : p === 'minimax'
+              ? 'MiniMax 池'
+              : p === 'raccoon'
+                ? '小浣熊池'
+                : p === 'custom'
+                  ? '自定义上游池'
+                  : 'Trae/Buddy/Qoder/BuddyAI/CodeArts/MiniMax/小浣熊/自定义';
 
 export default function ApiKeysManager({
   onSubModalChange,
@@ -97,18 +111,18 @@ export default function ApiKeysManager({
   const [buddyAiPoolStatus, setBuddyAiPoolStatus] = useState<PoolStatus[]>([]);
   const [qoderPoolStatus, setQoderPoolStatus] = useState<PoolStatus[]>([]);
   const [codeArtsPoolStatus, setCodeArtsPoolStatus] = useState<PoolStatus[]>([]);
+  const [minimaxPoolStatus, setMinimaxPoolStatus] = useState<PoolStatus[]>([]);
+  const [raccoonPoolStatus, setRaccoonPoolStatus] = useState<PoolStatus[]>([]);
   // 自定义上游条目（issue #269）：Key 绑定 custom 池时白名单按 cm.id 过滤
   // （custom_lb.rs pick_upstream），候选列表须列自定义上游而非五池账号
   const [customModels, setCustomModels] = useState<CustomModel[]>([]);
-  // 今日按 Key 的 token 用量（「今日已用」列展示；四桶分账记账，跨桶合并后按 Key 聚合）
+  // 今日按 Key 的 token 用量（「今日已用」列展示；多桶分账记账，跨桶合并后按 Key 聚合）
   const [usage, setUsage] = useState<UsageDayView[][]>([]);
-  // Qoder 上游开关（对齐方案 §5.3 警告徽标数据源，已交付归档）：
-  // Key 绑定 Qoder 池但未启用时显式告警；null = 未知（不告警）
   const [qoderEnabled, setQoderEnabled] = useState<boolean | null>(null);
-  // BuddyAI 国际上游开关（同上口径）：Key 绑定 buddy-ai 池但未启用时显式告警
   const [buddyAiEnabled, setBuddyAiEnabled] = useState<boolean | null>(null);
-  // CodeArts 上游开关（同上口径）：Key 绑定 codearts 池但未启用时显式告警
   const [codeartsEnabled, setCodeartsEnabled] = useState<boolean | null>(null);
+  const [minimaxEnabled, setMinimaxEnabled] = useState<boolean | null>(null);
+  const [raccoonEnabled, setRaccoonEnabled] = useState<boolean | null>(null);
 
   // ---- 多 API Key 管理（原 ApiService.tsx 逻辑原样搬移） ----
   const loadKeys = useCallback(async () => {
@@ -231,7 +245,9 @@ export default function ApiKeysManager({
     // issue #30：bind="" 旧数据裸 uid 显示时归一为 buddy: 前缀（与候选编码对齐，
     // UI 勾选状态与实际限定一致）；原值存入 editOrigRef，保存时未改动则写回原值
     const norm = (v: string) =>
-      !k.bind_pool && v && !/^(trae|buddy|buddy-ai|qoder|codearts|custom):/i.test(v) ? `buddy:${v}` : v;
+      !k.bind_pool && v && !/^(trae|buddy|buddy-ai|qoder|codearts|minimax|raccoon|custom):/i.test(v)
+        ? `buddy:${v}`
+        : v;
     editOrigRef.current = { allowed: k.allowed_accounts, dedicated: k.dedicated_account || '' };
     setEditAllowed(new Set(k.allowed_accounts.map(norm)));
     setEditMode(k.schedule_mode || 'expire_first');
@@ -281,6 +297,72 @@ export default function ApiKeysManager({
       .catch(() => {
         /* 保留上次候选 */
       });
+    api.apiServer
+      .minimaxPoolStatus()
+      .then((list) => {
+        if (list.length > 0) {
+          setMinimaxPoolStatus(list);
+        } else {
+          api.minimax
+            .accountsList()
+            .then((rows) =>
+              setMinimaxPoolStatus(
+                rows
+                  .filter((a) => a.enabled)
+                  .map((a) => ({
+                    uid: a.id,
+                    name: a.name,
+                    credits: a.credits_remaining,
+                    credits_expire_at: null,
+                    cooling: false,
+                    cooldown_until: null,
+                    cooldown_reason: null,
+                    disabled: false,
+                    err_count: 0,
+                  })),
+              ),
+            )
+            .catch(() => {});
+        }
+      })
+      .catch(() => {});
+    api.apiServer
+      .raccoonPoolStatus()
+      .then((list) => {
+        if (list.length > 0) {
+          setRaccoonPoolStatus(list);
+        } else {
+          api.raccoon
+            .accountsList()
+            .then((rows) =>
+              setRaccoonPoolStatus(
+                rows
+                  .filter((a) => a.enabled && !a.needs_relogin)
+                  .map((a) => ({
+                    uid: a.id,
+                    name: a.name,
+                    credits: a.credits_remaining,
+                    credits_expire_at: null,
+                    cooling: false,
+                    cooldown_until: null,
+                    cooldown_reason: null,
+                    disabled: false,
+                    err_count: 0,
+                  })),
+              ),
+            )
+            .catch(() => {});
+        }
+      })
+      .catch(() => {});
+    api.minimax
+      .poolConfigGet()
+      .then((c) => setMinimaxEnabled(c.enabled))
+      .catch(() => {});
+    api.raccoon
+      .poolConfigGet()
+      .then((c) => setRaccoonEnabled(c.enabled))
+      .catch(() => {});
     // 自定义上游条目即时刷新（issue #269 审查 M-1）：custom 池候选的数据源，
     // 与五池候选「弹框打开即刷新」惯例一致
     api.apiServer
@@ -295,7 +377,8 @@ export default function ApiKeysManager({
     if (!editKey) return;
     // issue #30：归一化比较——用户未改动白名单/专一（仅打开弹框触发的前缀归一）
     // 时写回原值，旧裸 uid 保持旧语义（trae 不限）；改动过才落前缀编码（升级语义）
-    const stripTag = (v: string) => v.replace(/^(trae|buddy|buddy-ai|qoder|codearts|custom):/i, '');
+    const stripTag = (v: string) =>
+      v.replace(/^(trae|buddy|buddy-ai|qoder|codearts|minimax|raccoon|custom):/i, '');
     const normSig = (arr: string[]) =>
       arr
         .map(stripTag)
@@ -453,18 +536,70 @@ export default function ApiKeysManager({
       .catch(() => {
         /* 保留空列表 */
       });
-    // 自定义上游条目（issue #269）：custom 池绑定的候选数据源。
-    // 挂载即刷新（审查问题8：绑定 custom 池但全部模型停用的警告徽标需要最新
-    // 启停状态，仅弹框内刷新在页面常驻时可能读到陈旧列表）
+    api.apiServer
+      .minimaxPoolStatus()
+      .then((list) => {
+        if (list.length > 0) {
+          setMinimaxPoolStatus(list);
+        } else {
+          api.minimax
+            .accountsList()
+            .then((rows) =>
+              setMinimaxPoolStatus(
+                rows
+                  .filter((a) => a.enabled)
+                  .map((a) => ({
+                    uid: a.id,
+                    name: a.name,
+                    credits: a.credits_remaining,
+                    credits_expire_at: null,
+                    cooling: false,
+                    cooldown_until: null,
+                    cooldown_reason: null,
+                    disabled: false,
+                    err_count: 0,
+                  })),
+              ),
+            )
+            .catch(() => {});
+        }
+      })
+      .catch(() => {});
+    api.apiServer
+      .raccoonPoolStatus()
+      .then((list) => {
+        if (list.length > 0) {
+          setRaccoonPoolStatus(list);
+        } else {
+          api.raccoon
+            .accountsList()
+            .then((rows) =>
+              setRaccoonPoolStatus(
+                rows
+                  .filter((a) => a.enabled && !a.needs_relogin)
+                  .map((a) => ({
+                    uid: a.id,
+                    name: a.name,
+                    credits: a.credits_remaining,
+                    credits_expire_at: null,
+                    cooling: false,
+                    cooldown_until: null,
+                    cooldown_reason: null,
+                    disabled: false,
+                    err_count: 0,
+                  })),
+              ),
+            )
+            .catch(() => {});
+        }
+      })
+      .catch(() => {});
     api.apiServer
       .customModelsList()
       .then(setCustomModels)
       .catch(() => {
         /* 保留空列表 */
       });
-    // 今日 token 用量（读落盘数据，仅取当日条目）：六桶并拉——key_tokens 按池分账
-    // （Trae/Buddy/BuddyAI 国际/Qoder/CodeArts/Custom 各自的 DayStats），只读 Trae 桶会漏记
-    // 非 Trae 流量的 Key 用量
     Promise.all([
       api.apiServer.usageStats(14).catch(() => [] as UsageDayView[]),
       api.apiServer.wbUsageStats(14).catch(() => [] as UsageDayView[]),
@@ -472,10 +607,11 @@ export default function ApiKeysManager({
       api.apiServer.customUsageStats(14).catch(() => [] as UsageDayView[]),
       api.apiServer.qoderUsageStats(14).catch(() => [] as UsageDayView[]),
       api.apiServer.codeArtsUsageStats(14).catch(() => [] as UsageDayView[]),
-    ]).then(([trae, wb, buddyAi, custom, qoder, codearts]) =>
-      setUsage([trae, wb, buddyAi, custom, qoder, codearts]),
+      api.apiServer.minimaxUsageStats(14).catch(() => [] as UsageDayView[]),
+      api.apiServer.raccoonUsageStats(14).catch(() => [] as UsageDayView[]),
+    ]).then(([trae, wb, buddyAi, custom, qoder, codearts, minimax, raccoon]) =>
+      setUsage([trae, wb, buddyAi, custom, qoder, codearts, minimax, raccoon]),
     );
-    // Qoder / BuddyAI 国际 / CodeArts 上游开关（Key 绑定对应池的警告徽标数据源）
     api.apiServer
       .poolList()
       .then((p) => {
@@ -486,6 +622,14 @@ export default function ApiKeysManager({
       .catch(() => {
         /* 未知状态不告警 */
       });
+    api.minimax
+      .poolConfigGet()
+      .then((c) => setMinimaxEnabled(c.enabled))
+      .catch(() => {});
+    api.raccoon
+      .poolConfigGet()
+      .then((c) => setRaccoonEnabled(c.enabled))
+      .catch(() => {});
   }, [loadKeys, generateKeyValue]);
 
   // 子弹框开关状态上报（供主弹窗屏蔽 ESC 双关）
@@ -543,15 +687,17 @@ export default function ApiKeysManager({
     if (editBindPool === 'buddy-ai') return tag('buddy-ai', buddyAiPoolStatus);
     if (editBindPool === 'qoder') return tag('qoder', qoderPoolStatus);
     if (editBindPool === 'codearts') return tag('codearts', codeArtsPoolStatus);
+    if (editBindPool === 'minimax') return tag('minimax', minimaxPoolStatus);
+    if (editBindPool === 'raccoon') return tag('raccoon', raccoonPoolStatus);
     if (editBindPool === 'custom') return customCandidates();
-    // 跟随全局调度：五池账号 + 自定义上游条目一并展示（审查修复：此前漏列
-    // custom 条目，全局模式下无法勾选自定义上游做白名单/专一）
     return [
       ...tag('trae', poolStatus),
       ...tag('buddy', buddyPoolStatus),
       ...tag('buddy-ai', buddyAiPoolStatus),
       ...tag('qoder', qoderPoolStatus),
       ...tag('codearts', codeArtsPoolStatus),
+      ...tag('minimax', minimaxPoolStatus),
+      ...tag('raccoon', raccoonPoolStatus),
       ...customCandidates(),
     ];
   }, [
@@ -561,6 +707,8 @@ export default function ApiKeysManager({
     buddyAiPoolStatus,
     qoderPoolStatus,
     codeArtsPoolStatus,
+    minimaxPoolStatus,
+    raccoonPoolStatus,
     customModels,
   ]);
 
@@ -575,7 +723,7 @@ export default function ApiKeysManager({
   // 显隐联动（isPoolVisible 对 custom 恒 true），候选列表已含 custom 条目，
   // 白名单区提示文案的池清单须同步列出，否则提示与候选列表口径不一致
   const visiblePoolsText =
-    (['trae', 'buddy', 'qoder', 'buddy-ai', 'codearts', 'custom'] as CandidatePool[])
+    (['trae', 'buddy', 'qoder', 'buddy-ai', 'codearts', 'minimax', 'raccoon', 'custom'] as CandidatePool[])
       .filter((p) => isPoolVisible(settings, p))
       .map((p) => POOL_TAG[p].label)
       .join(' + ') || '无可见池';
@@ -646,7 +794,7 @@ export default function ApiKeysManager({
           <label className="mb-1 block whitespace-nowrap text-xs text-slate-500 dark:text-zinc-400">
             资源池<span className="ml-1 font-normal text-slate-400">（优先走所选池）</span>
           </label>
-          <div className="flex gap-1">
+          <div className="flex flex-wrap gap-1">
             {[
               { key: '', label: '全局', title: '不绑定，按系统策略选池' },
               { key: 'trae', label: 'Trae', title: '优先走 Trae，异常可回退' },
@@ -654,6 +802,8 @@ export default function ApiKeysManager({
               { key: 'buddy-ai', label: 'BuddyAI', title: '优先走 BuddyAI 国际池，异常可回退' },
               { key: 'qoder', label: 'Qoder', title: '优先走 Qoder，异常可回退' },
               { key: 'codearts', label: 'CodeArts', title: '优先走 CodeArts，异常可回退' },
+              { key: 'minimax', label: 'MiniMax', title: '优先走 MiniMax Code，异常可回退' },
+              { key: 'raccoon', label: '小浣熊', title: '优先走商汤小浣熊，异常可回退' },
               { key: 'custom', label: '自定义', title: '优先走自定义上游组，异常可回退' },
               // 应用显隐联动：新增 Key 不提供隐藏应用的池选项
             ].filter((p) => p.key === '' || isPoolVisible(settings, p.key)).map((p) => (
@@ -787,6 +937,8 @@ export default function ApiKeysManager({
                       {k.bind_pool === 'buddy-ai' && <Badge tone="cyan" className="ml-1">BuddyAI 国际池</Badge>}
                       {k.bind_pool === 'qoder' && <Badge tone="violet" className="ml-1">Qoder 池</Badge>}
                       {k.bind_pool === 'codearts' && <Badge tone="cyan" className="ml-1">CodeArts 池</Badge>}
+                      {k.bind_pool === 'minimax' && <Badge tone="amber" className="ml-1">MiniMax 池</Badge>}
+                      {k.bind_pool === 'raccoon' && <Badge tone="green" className="ml-1">小浣熊池</Badge>}
                       {/* issue #269：绑定自定义上游池徽标（此前缺失，绑定成功不可见） */}
                       {k.bind_pool === 'custom' && <Badge tone="blue" className="ml-1">自定义上游池</Badge>}
                       {/* 审查问题8（对齐 Qoder 上游未启用同口径）：绑定 custom 池但
@@ -822,6 +974,22 @@ export default function ApiKeysManager({
                         <span
                           className="ml-1 inline-flex align-middle"
                           title="CodeArts 上游未启用：该 Key 的请求将显式报错；开启入口在 CodeArts「资源调度」页"
+                        >
+                          <Badge tone="amber">上游未启用</Badge>
+                        </span>
+                      )}
+                      {k.bind_pool === 'minimax' && minimaxEnabled === false && (
+                        <span
+                          className="ml-1 inline-flex align-middle"
+                          title="MiniMax Code 上游未启用：该 Key 的请求将显式报错；开启入口在 MiniMax Code「资源调度」页"
+                        >
+                          <Badge tone="amber">上游未启用</Badge>
+                        </span>
+                      )}
+                      {k.bind_pool === 'raccoon' && raccoonEnabled === false && (
+                        <span
+                          className="ml-1 inline-flex align-middle"
+                          title="商汤小浣熊上游未启用：该 Key 的请求将显式报错；开启入口在小浣熊「资源调度」页"
                         >
                           <Badge tone="amber">上游未启用</Badge>
                         </span>
@@ -923,7 +1091,7 @@ export default function ApiKeysManager({
             <div className="mb-1.5 text-xs font-medium text-slate-500">
               资源池<span className="ml-1 font-normal text-slate-400">（绑定后该 Key 的请求优先走所选池）</span>
             </div>
-            <div className="flex gap-2">
+            <div className="grid grid-cols-3 gap-2">
               {[
                 { key: '', label: '跟随全局调度', desc: '不绑定，按系统策略选池' },
                 { key: 'trae', label: 'Trae 池', desc: '优先走 Trae，异常可回退' },
@@ -931,13 +1099,15 @@ export default function ApiKeysManager({
                 { key: 'buddy-ai', label: 'BuddyAI 池', desc: '优先走 BuddyAI，异常可回退' },
                 { key: 'qoder', label: 'Qoder 池', desc: '优先走 Qoder，异常可回退' },
                 { key: 'codearts', label: 'CodeArts 池', desc: '优先走 CodeArts，异常可回退' },
+                { key: 'minimax', label: 'MiniMax 池', desc: '优先走 MiniMax Code，异常可回退' },
+                { key: 'raccoon', label: '小浣熊池', desc: '优先走商汤小浣熊，异常可回退' },
                 { key: 'custom', label: '自定义上游池', desc: '优先走自定义上游组，异常可回退' },
                 // 应用显隐联动：保留全量按钮（存量 bind_pool 指向隐藏池时需有选中态），
                 // 隐藏池加「已隐藏」徽标——隐藏不停功能、不删数据
               ].map((p) => (
                 <button
                   key={p.key}
-                  className={`flex-1 rounded-lg border p-2.5 text-left text-xs ${editBindPool === p.key ? 'border-indigo-400 bg-indigo-50 dark:bg-indigo-500/10' : 'border-slate-200 dark:border-zinc-700'}`}
+                  className={`rounded-lg border p-2.5 text-left text-xs ${editBindPool === p.key ? 'border-indigo-400 bg-indigo-50 dark:bg-indigo-500/10' : 'border-slate-200 dark:border-zinc-700'}`}
                   onClick={() => switchBindPool(p.key)}
                 >
                   <div className="font-medium">
@@ -969,6 +1139,18 @@ export default function ApiKeysManager({
               <p className="mt-1.5 text-xs text-amber-500">
                 CodeArts 上游当前未启用：保存后该 Key 的请求将显式报错；请先到
                 CodeArts「资源调度」页开启「启用 CodeArts 上游」。
+              </p>
+            )}
+            {editBindPool === 'minimax' && minimaxEnabled === false && (
+              <p className="mt-1.5 text-xs text-amber-500">
+                MiniMax Code 上游当前未启用：保存后该 Key 的请求将显式报错；请先到
+                MiniMax Code「资源调度」页开启上游总开关。
+              </p>
+            )}
+            {editBindPool === 'raccoon' && raccoonEnabled === false && (
+              <p className="mt-1.5 text-xs text-amber-500">
+                商汤小浣熊上游当前未启用：保存后该 Key 的请求将显式报错；请先到
+                小浣熊「资源调度」页开启上游总开关。
               </p>
             )}
             {/* 审查问题8（对齐 Qoder 同口径）：绑定 custom 池但自定义上游全部停用 →
