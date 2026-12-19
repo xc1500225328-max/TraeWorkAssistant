@@ -201,7 +201,7 @@ node scripts/package_portable.mjs   # 便携版 zip（AI Work 助手_<版本>_x6
 | --- | --- | --- |
 | `AIWORK_MAX_BODY_BYTES` | `33554432`（32MiB） | API 网关请求体上限（单位：字节），合法区间 256KiB~64MiB，非法 / 越界值回退默认并在日志告警。agent CLI 等长上下文客户端若仍报 413 `request_too_large`，可调高至 64MiB 内的任意值 |
 | `AIWORK_DATA_DIR` | 正式版 `%APPDATA%\AIWorkAssistant`；开发模式 `%APPDATA%\AIWorkAssistant-dev` | 自定义应用数据根目录（`conf/`、`data/`、`logs/` 均在其下）；开发模式或指定自定义目录时自动跳过旧版品牌/计划任务迁移，避免与本机并存正式版互相干扰（兼容旧名 `AIWORKDATA_DIR`） |
-| `AIWORK_UPDATE_REPO` | `smart-open/TraeWorkAssistant` | 自更新 GitHub 仓库（`owner/repo` 格式），供自维护 Fork 切换发布源；格式非法时 fail-closed 拒绝更新，绝不静默回退上游源 |
+| `AIWORK_UPDATE_REPO` | `xc1500225328-max/TraeWorkAssistant` | 自更新 GitHub 仓库（`owner/repo` 格式），当前默认指向本 Fork，可按需切回上游 `smart-open/TraeWorkAssistant` 或其他仓库；格式非法时 fail-closed 拒绝更新，绝不静默回退 |
 | `AIWORK_DISABLE_UPDATE` | 未设置 | 设为 `1` / `true` / `yes` 时禁用更新检查、下载、安装与静默自动更新 |
 | `AIWORK_ALLOW_DEV_AUTO_UPDATE` | 未设置 | 开发模式（`debug_assertions`）默认跳过静默自动更新，仅显式设为 `1` 时放行 |
 

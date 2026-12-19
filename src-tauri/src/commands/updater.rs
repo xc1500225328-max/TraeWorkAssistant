@@ -31,7 +31,7 @@ use std::io::{Read, Write};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, State};
 
-const DEFAULT_UPDATE_REPO: &str = "smart-open/TraeWorkAssistant";
+const DEFAULT_UPDATE_REPO: &str = "xc1500225328-max/TraeWorkAssistant";
 const UPDATE_DISABLED: &str = "AIWORK_DISABLE_UPDATE 已禁用应用更新";
 
 /// 仅缺省或空串使用默认仓库。不能 trim，否则错误配置可能悄悄切回默认源。
@@ -1367,7 +1367,7 @@ mod tests {
     #[test]
     fn update_repo_defaults_and_valid_segments() {
         for value in [None, Some("")] {
-            assert_eq!(parse_update_repo(value).unwrap(), "smart-open/TraeWorkAssistant");
+            assert_eq!(parse_update_repo(value).unwrap(), DEFAULT_UPDATE_REPO);
         }
         for repo in ["a/b", "My-Org_1/Work.App-2", "owner/.github"] {
             assert_eq!(parse_update_repo(Some(repo)).unwrap(), repo);
@@ -1591,15 +1591,16 @@ mod tests {
     #[test]
     fn download_url_prefix_gate() {
         let source = ReleaseSource::parse(None).unwrap();
-        assert!(source.is_trusted_download_url(
-            "https://github.com/smart-open/TraeWorkAssistant/releases/download/v3.8.2/AI.Work._3.8.2_x64-setup.exe"
-        ));
-        // 非 https / 非官方域名 / 错仓库 / 错路径形态 / 空串一律拒绝
+        assert!(source.is_trusted_download_url(&format!(
+            "https://github.com/{DEFAULT_UPDATE_REPO}/releases/download/v3.8.2/AI.Work._3.8.2_x64-setup.exe"
+        )));
+        // 非 https / 非官方域名 / 错仓库（含上游源防误覆盖）/ 错路径形态 / 空串一律拒绝
         for bad in [
-            "http://github.com/smart-open/TraeWorkAssistant/releases/download/v1/x.exe",
-            "https://evil.com/smart-open/TraeWorkAssistant/releases/download/v1/x.exe",
-            "https://github.com/smart-open/OtherRepo/releases/download/v1/x.exe",
-            "https://github.com/smart-open/TraeWorkAssistant/releases/expanded_assets/v1",
+            "http://github.com/xc1500225328-max/TraeWorkAssistant/releases/download/v1/x.exe",
+            "https://evil.com/xc1500225328-max/TraeWorkAssistant/releases/download/v1/x.exe",
+            "https://github.com/smart-open/TraeWorkAssistant/releases/download/v1/x.exe",
+            "https://github.com/xc1500225328-max/OtherRepo/releases/download/v1/x.exe",
+            "https://github.com/xc1500225328-max/TraeWorkAssistant/releases/expanded_assets/v1",
             "",
         ] {
             assert!(!source.is_trusted_download_url(bad), "须拒绝: {bad:?}");
@@ -1610,7 +1611,7 @@ mod tests {
     #[test]
     fn download_url_identity_gate() {
         let source = ReleaseSource::parse(None).unwrap();
-        let base = "https://github.com/smart-open/TraeWorkAssistant/releases/download/";
+        let base = format!("https://github.com/{DEFAULT_UPDATE_REPO}/releases/download/");
         // 正常形态：tag 带 v 前缀 / 裸版本号两种均接受
         for tag in ["v3.8.2", "3.8.2"] {
             assert!(verify_release_identity(
@@ -1647,7 +1648,7 @@ mod tests {
     /// A（issue #264）：expanded_assets 页面资产解析——结构锚定 v3.9.10 实测形态
     #[test]
     fn parse_assets_from_expanded_assets_html() {
-        let source = ReleaseSource::parse(None).unwrap();
+        let source = ReleaseSource::parse(Some("smart-open/TraeWorkAssistant")).unwrap();
         let html = concat!(
             r#"<div><a href="/smart-open/TraeWorkAssistant/releases/download/v3.9.10/AI.Work._3.9.10_x64-setup.exe" rel="nofollow"><span>AI.Work._3.9.10_x64-setup.exe</span></a> "#,
             r#"<span>9.92 MB</span>"#,
@@ -1691,7 +1692,7 @@ mod tests {
     /// A：releases/latest 重定向最终 URL 提取 tag
     #[test]
     fn latest_redirect_tag_extraction() {
-        let source = ReleaseSource::parse(None).unwrap();
+        let source = ReleaseSource::parse(Some("smart-open/TraeWorkAssistant")).unwrap();
         assert_eq!(
             tag_from_latest_url(
                 &source,
