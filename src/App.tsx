@@ -41,6 +41,10 @@ import BuddyAiCheckin from './pages/buddyai/BuddyAiCheckin';
 import BuddyAiCredits from './pages/buddyai/BuddyAiCredits';
 import BuddyAiApiService from './pages/buddyai/BuddyAiApiService';
 import BuddyAiSettings from './pages/buddyai/BuddyAiSettings';
+import MiniMaxOverview from './pages/minimax/MiniMaxOverview';
+import MiniMaxAccounts from './pages/minimax/MiniMaxAccounts';
+import MiniMaxCheckin from './pages/minimax/MiniMaxCheckin';
+import MiniMaxApiService from './pages/minimax/MiniMaxApiService';
 import ApiManagerModal from './components/api/ApiManagerModal';
 import TraeWorkMigrationGuide from './components/TraeWorkMigrationGuide';
 
@@ -120,6 +124,14 @@ function renderView(view: string) {
       return <BuddyAiApiService />;
     case 'buddyai-settings':
       return <BuddyAiSettings />;
+    case 'minimax-overview':
+      return <MiniMaxOverview />;
+    case 'minimax-accounts':
+      return <MiniMaxAccounts />;
+    case 'minimax-checkin':
+      return <MiniMaxCheckin />;
+    case 'minimax-api-service':
+      return <MiniMaxApiService />;
     default:
       return <Dashboard />;
   }

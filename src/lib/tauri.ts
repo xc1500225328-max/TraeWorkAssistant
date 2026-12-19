@@ -68,6 +68,14 @@ import type {
   ApiLogRecentResult,
   UpdateAutoTickResult,
   RuntimeMaintenanceInfo,
+  MiniMaxAccountView,
+  MiniMaxOAuthSession,
+  MiniMaxOAuthPollResult,
+  MiniMaxCheckinRecord,
+  MiniMaxCheckinSummary,
+  MiniMaxCreditSnapshot,
+  MiniMaxModelInfo,
+  MiniMaxPoolConfig,
   PoolStatus,
   ProfileInfo,
   ProxyLogListResult,
@@ -1406,6 +1414,47 @@ export const api = {
   },
   maintenance: {
     info: () => invoke<RuntimeMaintenanceInfo>('runtime_maintenance_info'),
+  },
+  minimax: {
+    accountsList: () => invoke<MiniMaxAccountView[]>('minimax_accounts_list'),
+    accountAddManual: (p: {
+      name: string;
+      accessToken: string;
+      region?: string | null;
+      refreshToken?: string | null;
+      note?: string | null;
+    }) => invoke<MiniMaxAccountView>('minimax_account_add_manual', p),
+    accountUpdate: (p: {
+      id: string;
+      name?: string | null;
+      note?: string | null;
+      enabled?: boolean | null;
+      region?: string | null;
+    }) => invoke<MiniMaxAccountView>('minimax_account_update', p),
+    accountRemove: (id: string) => invoke<void>('minimax_account_remove', { id }),
+    accountRefreshToken: (id: string) =>
+      invoke<MiniMaxAccountView>('minimax_account_refresh_token', { id }),
+    oauthStart: (region?: string | null) =>
+      invoke<MiniMaxOAuthSession>('minimax_oauth_start', { region: region ?? null }),
+    oauthPoll: (state: string) =>
+      invoke<MiniMaxOAuthPollResult>('minimax_oauth_poll', { state }),
+    checkinStart: (p?: { userIds?: string[] | null; skipCheckedIn?: boolean | null }) =>
+      invoke<MiniMaxCheckinSummary>('minimax_checkin_start', {
+        userIds: p?.userIds ?? null,
+        skipCheckedIn: p?.skipCheckedIn ?? true,
+      }),
+    checkinResults: (days?: number | null) =>
+      invoke<MiniMaxCheckinRecord[]>('minimax_checkin_results', { days: days ?? 30 }),
+    creditsFetch: (id?: string | null) =>
+      invoke<MiniMaxCreditSnapshot[]>('minimax_credits_fetch', { id: id ?? null }),
+    modelsList: () => invoke<MiniMaxModelInfo[]>('minimax_models_list'),
+    modelsSync: (region?: string | null) =>
+      invoke<MiniMaxModelInfo[]>('minimax_models_sync', { region: region ?? null }),
+    poolConfigGet: () => invoke<MiniMaxPoolConfig>('minimax_pool_config_get'),
+    poolConfigSet: (enabled: boolean) =>
+      invoke<MiniMaxPoolConfig>('minimax_pool_config_set', { enabled }),
+    onCheckinProgress: async (cb: (line: string) => void): Promise<UnlistenFn> =>
+      listen<string>('minimax-checkin-progress', (ev) => cb(ev.payload)),
   },
 };
 

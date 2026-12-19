@@ -717,6 +717,21 @@ fn main() {
             commands::codearts::codearts_oauth_login,
             commands::codearts::codearts_oauth_cancel,
             commands::codearts::codearts_oauth_submit_code,
+            // MiniMax Code
+            commands::minimax::minimax_accounts_list,
+            commands::minimax::minimax_account_add_manual,
+            commands::minimax::minimax_account_update,
+            commands::minimax::minimax_account_remove,
+            commands::minimax::minimax_account_refresh_token,
+            commands::minimax::minimax_oauth_start,
+            commands::minimax::minimax_oauth_poll,
+            commands::minimax::minimax_checkin_start,
+            commands::minimax::minimax_checkin_results,
+            commands::minimax::minimax_credits_fetch,
+            commands::minimax::minimax_models_list,
+            commands::minimax::minimax_models_sync,
+            commands::minimax::minimax_pool_config_get,
+            commands::minimax::minimax_pool_config_set,
             tasks::scheduler::scheduler_status,
         ])
         .setup(|app| {

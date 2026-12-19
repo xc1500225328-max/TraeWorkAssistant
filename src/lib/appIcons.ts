@@ -134,6 +134,7 @@ export const DEFAULT_APP_ICONS: Record<AppKey, string> = {
   buddy: 'Bot',
   qoder: 'Boxes',
   codearts: 'Code2',
+  minimax: 'Zap',
   doubao: 'LayoutGrid',
   'buddy-ai': 'Globe',
 };

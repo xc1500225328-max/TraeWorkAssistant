@@ -1,10 +1,10 @@
 import type { AppKey, Settings } from '../types';
 
 /** 全部合法应用 key */
-export const ALL_APPS: AppKey[] = ['trae', 'buddy', 'qoder', 'codearts', 'doubao', 'buddy-ai'];
+export const ALL_APPS: AppKey[] = ['trae', 'buddy', 'qoder', 'codearts', 'minimax', 'doubao', 'buddy-ai'];
 
 /** 参与资源池调度的应用（豆包无池；custom 池恒可见不在此列） */
-export const POOL_APPS: AppKey[] = ['trae', 'buddy', 'qoder', 'buddy-ai', 'codearts'];
+export const POOL_APPS: AppKey[] = ['trae', 'buddy', 'qoder', 'buddy-ai', 'codearts', 'minimax'];
 
 /** 资源池 key → 所属应用（custom 恒可见不在映射内；未知池视为可见） */
 const POOL_TO_APP: Partial<Record<string, AppKey>> = {
@@ -12,6 +12,7 @@ const POOL_TO_APP: Partial<Record<string, AppKey>> = {
   buddy: 'buddy',
   qoder: 'qoder',
   codearts: 'codearts',
+  minimax: 'minimax',
   'buddy-ai': 'buddy-ai',
 };
 
@@ -75,6 +76,7 @@ const POOL_TEXT: Record<string, string> = {
   buddy: 'Buddy',
   qoder: 'Qoder',
   codearts: 'CodeArts',
+  minimax: 'MiniMax',
   'buddy-ai': 'BuddyAI 国际',
 };
 

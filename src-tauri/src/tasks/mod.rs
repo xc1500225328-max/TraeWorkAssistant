@@ -28,6 +28,8 @@ pub mod doubao_checkin;
 pub mod doubao_probe;
 pub mod doubao_quota;
 pub mod doubao_session;
+pub mod minimax_checkin;
+pub mod minimax_common;
 pub mod qoder_catalog;
 pub mod qoder_checkin;
 pub mod qoder_common;

@@ -42,10 +42,15 @@ export type ViewKey =
   | 'buddyai-checkin'
   | 'buddyai-credits'
   | 'buddyai-api-service'
-  | 'buddyai-settings';
+  | 'buddyai-settings'
+  // MiniMax Code 应用页面（一等平台：OAuth2 设备码 + 每日签到 + 积分账本 + 网关资源调度）
+  | 'minimax-overview'
+  | 'minimax-accounts'
+  | 'minimax-checkin'
+  | 'minimax-api-service';
 
-/** 侧边栏应用切换（左下角 Tab）：Trae 当前菜单 / Buddy / Qoder（F-80）/ 豆包 / BuddyAI（buddy-ai 国际版） */
-export type AppKey = 'trae' | 'buddy' | 'qoder' | 'codearts' | 'doubao' | 'buddy-ai';
+/** 侧边栏应用切换（左下角 Tab）：Trae / Buddy / Qoder / CodeArts / MiniMax / 豆包 / BuddyAI */
+export type AppKey = 'trae' | 'buddy' | 'qoder' | 'codearts' | 'minimax' | 'doubao' | 'buddy-ai';
 
 /** 各应用的默认落地页 */
 export const APP_HOME_VIEW: Record<AppKey, ViewKey> = {
@@ -53,6 +58,7 @@ export const APP_HOME_VIEW: Record<AppKey, ViewKey> = {
   buddy: 'buddy-overview',
   qoder: 'qoder-overview',
   codearts: 'codearts-overview',
+  minimax: 'minimax-overview',
   doubao: 'doubao-overview',
   'buddy-ai': 'buddyai-overview',
 };
@@ -734,6 +740,102 @@ export interface RuntimeMaintenanceInfo {
   update_repo: string | null;
   update_repo_error: string | null;
   updates_disabled: boolean;
+}
+
+// ==================== MiniMax Code 一等平台 DTO ====================
+
+export interface MiniMaxAccountView {
+  id: string;
+  name: string;
+  region: string;
+  account: string;
+  account_id: string;
+  real_user_id: string;
+  has_refresh_token: boolean;
+  expires_at: number;
+  issued_at: number;
+  credits_remaining: number | null;
+  credits_total: number | null;
+  credits_updated_at: number | null;
+  last_checkin_at: string | null;
+  last_checkin_status: string | null;
+  last_checkin_credit: number | null;
+  enabled: boolean;
+  note: string;
+  created_at: string;
+}
+
+export interface MiniMaxOAuthSession {
+  state: string;
+  auth_url: string;
+  user_code: string;
+  interval: number;
+  region: string;
+}
+
+export interface MiniMaxOAuthPollResult {
+  status: 'pending' | 'done' | 'denied' | 'expired' | 'error' | string;
+  message: string;
+  interval: number;
+  account: MiniMaxAccountView | null;
+}
+
+export interface MiniMaxCheckinRecord {
+  id: string;
+  account_id: string;
+  name: string;
+  region: string;
+  status: 'claimed' | 'already' | 'failed' | 'skipped' | string;
+  credit: number | null;
+  message: string;
+  time: string;
+}
+
+export interface MiniMaxCheckinSummary {
+  total: number;
+  claimed: number;
+  already: number;
+  failed: number;
+  skipped: number;
+  total_points: number;
+  records: MiniMaxCheckinRecord[];
+}
+
+export interface MiniMaxCreditPackage {
+  name: string;
+  total: number;
+  used: number;
+  end: number | null;
+}
+
+export interface MiniMaxCreditSnapshot {
+  id: string;
+  name: string;
+  region: string;
+  remaining: number;
+  total: number;
+  source: string;
+  cycle_end: number | null;
+  packages: MiniMaxCreditPackage[];
+  error: string | null;
+  updated_at: number;
+}
+
+export interface MiniMaxModelInfo {
+  id: string;
+  name: string;
+  max_input_tokens: number | null;
+  max_output_tokens: number | null;
+  supports_images: boolean | null;
+  supports_tool_call: boolean | null;
+  supports_reasoning: boolean | null;
+}
+
+export interface MiniMaxPoolConfig {
+  enabled: boolean;
+  account_count: number;
+  enabled_account_count: number;
+  model_count: number;
 }
 
 /** 网关外的设备代理日志（与 api_logger 无关） */

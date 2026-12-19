@@ -229,6 +229,13 @@ pub struct AppState {
 const CONF_FILES: &[&str] = &["app_settings.json"];
 
 impl AppState {
+    /// MiniMax 在进程内共享独立池锁，覆盖手工构造的状态和后台克隆。
+    /// 持锁期间仅访问本地元数据和 Vault，网络请求在临界区外执行。
+    pub fn minimax_pool_lock(&self) -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn new() -> Result<Self, String> {
         // 数据目录：%APPDATA%\AIWorkAssistant，不存在则创建
         // macOS 适配预留（2026-10-03）：Qoder 账号池（qoder_pool/token store/

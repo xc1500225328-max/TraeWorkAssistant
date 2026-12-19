@@ -18,6 +18,7 @@ import {
   LayoutGrid,
   Globe,
   Code2,
+  Zap,
 } from 'lucide-react';
 import { useAppStore } from '../store';
 import { cn } from '../lib/cn';
@@ -88,6 +89,14 @@ const BUDDYAI_NAV: { key: ViewKey; label: string; icon: typeof Users }[] = [
   { key: 'buddyai-settings', label: '环境配置', icon: Settings },
 ];
 
+/** MiniMax Code 应用菜单（OAuth2 设备码 + 每日签到 + 积分账本 + 网关资源调度） */
+const MINIMAX_NAV: { key: ViewKey; label: string; icon: typeof Users }[] = [
+  { key: 'minimax-overview', label: '概述', icon: LayoutDashboard },
+  { key: 'minimax-accounts', label: '账号管理', icon: Users },
+  { key: 'minimax-checkin', label: '每日签到', icon: PlayCircle },
+  { key: 'minimax-api-service', label: '资源调度', icon: Server },
+];
+
 /** 应用切换 Tab：trae = 当前菜单；buddy = 批次1接入；qoder = F-80 接入；doubao = 接入中；
  *  buddy-ai = 国际版独立池（默认隐藏，系统设置-应用显示 opt-in） */
 export const APP_TABS: { key: AppKey; label: string; icon: typeof Users; disabled?: boolean; title?: string }[] = [
@@ -95,6 +104,7 @@ export const APP_TABS: { key: AppKey; label: string; icon: typeof Users; disable
   { key: 'buddy', label: 'Buddy', icon: Bot, title: 'WorkBuddy / CodeBuddy' },
   { key: 'qoder', label: 'Qoder', icon: Boxes, title: 'Qoder CN（Qoder CN IDE / Qoder CN / CLI）' },
   { key: 'codearts', label: 'CodeArts', icon: Code2, title: '华为云码道（国内站）' },
+  { key: 'minimax', label: 'MiniMax', icon: Zap, title: 'MiniMax Code（CN/EN 设备码 + 签到 + 网关池）' },
   { key: 'doubao', label: '豆包', icon: LayoutGrid },
   { key: 'buddy-ai', label: 'BuddyAI', icon: Globe, title: 'Buddy 国际版（buddy-ai 独立池）' },
 ];
@@ -153,6 +163,8 @@ export default function Sidebar({
       ? QODER_NAV
       : activeApp === 'codearts'
       ? CODEARTS_NAV
+      : activeApp === 'minimax'
+      ? MINIMAX_NAV
       : activeApp === 'buddy-ai'
       ? BUDDYAI_NAV
       : NAV;

@@ -7,6 +7,7 @@ pub mod codearts;
 pub mod custom;
 pub mod doubao;
 pub mod env;
+pub mod minimax;
 pub mod misc;
 pub mod oauth;
 pub mod oauth_loopback;
