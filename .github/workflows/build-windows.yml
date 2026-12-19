@@ -2,8 +2,8 @@ name: Build Windows EXE
 
 on:
   push:
-    branches:
-      - feat/export-accounts-json
+    tags:
+      - 'v*'
   workflow_dispatch:
 
 jobs:
@@ -34,6 +34,11 @@ jobs:
 
       - name: Install frontend dependencies
         run: npm ci
+
+      - name: Run frontend type check & tests
+        run: |
+          npx tsc --noEmit
+          npm run test
 
       - name: Build Tauri app (NSIS + MSI)
         run: npm run tauri build -- --bundles nsis,msi
