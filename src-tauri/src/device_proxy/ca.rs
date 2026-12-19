@@ -106,15 +106,94 @@ impl CaAuthority {
 }
 
 /// 查询 Windows 受信任根存储是否含本代理 CA（TraeDeviceProxyCA）。
-/// CryptoAPI 进程内查询：CertOpenSystemStoreW("ROOT") 打开的系统存储为
-/// HKLM Root + HKCU Root 合并只读视图，一次查询覆盖原 certutil `-store Root`
-/// 与 `-user -store Root` 双查语义；查询失败一律视为未安装（与
-/// commands::cert::cert_status 同语义）。替代 certutil 子进程：auto_start_proxy
-/// 开机自启链路登录早期会走到本探测，spawn 控制台程序可能撞系统初始化窗口期
-/// 报 0xc0000142（issue #137 同类风险清零）。
+/// 仅做主题名存在性检测（保留兼容口径）；需要校验与当前落盘 CA 是否同一张证书时
+/// 应调用 [`installed_in_windows_root_matching`]。
 #[cfg(target_os = "windows")]
 pub fn installed_in_windows_root() -> bool {
     root_store_has_subject("TraeDeviceProxyCA")
+}
+
+/// 读取当前落盘 CA 的 DER 字节（优先 `ca.cer`，缺失时从 `ca.crt` PEM 解码）。
+pub fn read_ca_der(certs_dir: &std::path::Path) -> Option<Vec<u8>> {
+    let cer = certs_dir.join("ca.cer");
+    if let Ok(der) = std::fs::read(&cer) {
+        if !der.is_empty() {
+            return Some(der);
+        }
+    }
+    let crt = certs_dir.join("ca.crt");
+    let pem = std::fs::read_to_string(&crt).ok()?;
+    pem_to_der(&pem).ok()
+}
+
+/// 精确校验 Windows 受信任根存储中是否存在与 `certs_dir` 下当前落盘 CA 完全一致
+/// （DER 字节/指纹逐字节相等）的证书。
+/// 修复：历史仅按 CN="TraeDeviceProxyCA" 存在性判定，当本地 CA 重建后 Windows
+/// 根库残留旧指纹 CA 时会误报「已安装 ✅」，导致所有被代理客户端（豆包/Trae 等）
+/// 全部 TLS 握手失败（CertificateUnknown）。
+#[cfg(target_os = "windows")]
+pub fn installed_in_windows_root_matching(certs_dir: &std::path::Path) -> bool {
+    let Some(expected_der) = read_ca_der(certs_dir) else {
+        return false;
+    };
+    root_store_has_der("TraeDeviceProxyCA", &expected_der)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn installed_in_windows_root_matching(_certs_dir: &std::path::Path) -> bool {
+    false
+}
+
+/// 在受信任根系统存储中按主题串遍历全部证书，确认是否存在与 `expected_der` 逐字节
+/// 相等的证书上下文（CryptoAPI 进程内，覆盖 HKLM + HKCU Root 合并视图）。
+#[cfg(target_os = "windows")]
+fn root_store_has_der(subject: &str, expected_der: &[u8]) -> bool {
+    use windows_sys::Win32::Security::Cryptography::{
+        CertCloseStore, CertFindCertificateInStore, CertFreeCertificateContext,
+        CertOpenSystemStoreW, CERT_FIND_SUBJECT_STR_W, PKCS_7_ASN_ENCODING,
+        X509_ASN_ENCODING,
+    };
+    if expected_der.is_empty() {
+        return false;
+    }
+    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain([0]).collect() };
+    let store_name = wide("ROOT");
+    let subject_w = wide(subject);
+    unsafe {
+        let store = CertOpenSystemStoreW(0, store_name.as_ptr());
+        if store.is_null() {
+            return false;
+        }
+        let mut matched = false;
+        let mut prev = std::ptr::null();
+        loop {
+            let found = CertFindCertificateInStore(
+                store,
+                X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+                0,
+                CERT_FIND_SUBJECT_STR_W,
+                subject_w.as_ptr().cast(),
+                prev,
+            );
+            if found.is_null() {
+                break;
+            }
+            let ctx = &*found;
+            if !ctx.pbCertEncoded.is_null() && ctx.cbCertEncoded as usize == expected_der.len() {
+                let bytes =
+                    std::slice::from_raw_parts(ctx.pbCertEncoded, ctx.cbCertEncoded as usize);
+                if bytes == expected_der {
+                    matched = true;
+                    CertFreeCertificateContext(found);
+                    break;
+                }
+            }
+            // 下轮传给 CertFindCertificateInStore 会自动释放 prev
+            prev = found;
+        }
+        CertCloseStore(store, 0);
+        matched
+    }
 }
 
 /// 在受信任根系统存储中按主题串查找证书（CryptoAPI 名称匹配，null 结尾宽串）。
@@ -486,5 +565,24 @@ mod tests {
     #[test]
     fn root_store_未命中主题返回false() {
         assert!(!root_store_has_subject("DefinitelyNotARealCA-0xC0000142-Test"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn root_store_der_mismatch_returns_false() {
+        // 即使系统已装 TraeDeviceProxyCA，随机假 DER 字节也必须判未匹配，防旧 CA 误报已安装
+        assert!(!root_store_has_der("TraeDeviceProxyCA", b"not-a-matching-ca-der"));
+    }
+
+    #[test]
+    fn read_ca_der_falls_back_to_pem() {
+        let tmp = std::env::temp_dir().join(format!("aiwork_ca_der_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let _ = ensure_ca(&tmp).unwrap();
+        let from_cer = read_ca_der(&tmp).expect("ca.cer should be readable");
+        std::fs::remove_file(tmp.join("ca.cer")).unwrap();
+        let from_crt = read_ca_der(&tmp).expect("should fall back to ca.crt PEM");
+        assert_eq!(from_cer, from_crt);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

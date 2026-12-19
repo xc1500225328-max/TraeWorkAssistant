@@ -280,9 +280,11 @@ impl ProxyServer {
         }
         // p3-2e：直连白名单域（命中域跳过上游 VPN 直连目标，qoder 国内域经 VPN 实测全挂）
         log.log(&format!("上游直连白名单域: {}", direct_domains.join(", ")));
-        // CA 安装状态如实探测输出（原为无条件提示，已安装也提示安装，误导用户）
-        if ca::installed_in_windows_root() {
-            log.log("CA 证书已安装到 Windows 受信任根（TraeDeviceProxyCA）✅");
+        // CA 安装状态按当前落盘 CA 指纹精确核验（避免重建 CA 后系统仍残存旧同名 CA 却误报 ✅）
+        if ca::installed_in_windows_root_matching(&cfg.certs_dir) {
+            log.log("CA 证书已安装到 Windows 受信任根（TraeDeviceProxyCA，指纹一致）✅");
+        } else if ca::installed_in_windows_root() {
+            log.log("⚠ 检测到 Windows 受信任根中的 TraeDeviceProxyCA 与当前本地 CA 指纹不一致（旧证书残留）：请删除旧 TraeDeviceProxyCA 并重新安装当前 certs/ca.cer，否则被代理客户端会报 CertificateUnknown");
         } else {
             log.log("⚠ CA 证书未安装：请在顶部「证书未信任」徽标或引导页一键安装（certs/ca.cer → Windows 受信任根），否则被代理的客户端会因证书不受信而无法加载页面");
         }
@@ -480,20 +482,19 @@ async fn handle_conn(
                 serve_mitm(tls, host, port, ctx, mitm_client).await;
             }
             Ok(Err(e)) => {
-                // 客户端主动中止（10053/eof）= 证书锁定或连接池竞争；节流记录防刷屏
-                let aborted = e.to_string().contains("10053")
-                    || e.to_string().contains("handshake eof")
-                    || e.to_string().contains("close_notify")
-                    || e.to_string().contains("unexpected EOF");
+                // 客户端主动中止（10053/eof）或明确发出 TLS 证书拒绝告警（CertificateUnknown/UnknownCA/BadCertificate）
+                // 均计入自适应证书锁定降级样本；节流记录防刷屏
+                let err_str = e.to_string();
+                let aborted = is_client_tls_reject(&err_str);
                 if aborted && ctx.note_handshake_fail(&host) {
                     // 自适应降级：失败样本 ≥ PIN_MIN_FAILS 且失败率 > 75% → 判定
                     // 证书锁定，后续该域 CONNECT 透明直通（进程内生效，重启复位）
                     ctx.log.log(&format!(
-                        "  [MITM] {host} 握手被客户端中止率达阈值（{PIN_MIN_FAILS}+ 次失败、成功率 <25%），疑似证书锁定，已自动降级为透明直通"
+                        "  [MITM] {host} 握手被客户端拒绝/中止率达阈值（{PIN_MIN_FAILS}+ 次失败、成功率 <25%），疑似证书锁定或证书不受信，已自动降级为透明直通"
                     ));
                 } else if !aborted {
                     ctx.log
-                        .log(&format!("  [MITM] TLS 握手失败 {host}:{port}: {e}"));
+                        .log(&format!("  [MITM] TLS 握手失败 {host}:{port}: {err_str}"));
                 }
             }
             Err(_) => ctx.log.log(&format!(
@@ -956,6 +957,21 @@ async fn bind_listener(port: u16) -> Result<TcpListener, String> {
     TcpListener::from_std(std_listener).map_err(|e| format!("监听器初始化失败: {e}"))
 }
 
+/// 判定 TLS 服务端握手错误是否由客户端主动中止或明确拒绝 MITM 证书所致。
+fn is_client_tls_reject(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    err.contains("10053")
+        || lower.contains("handshake eof")
+        || lower.contains("close_notify")
+        || lower.contains("unexpected eof")
+        || lower.contains("certificateunknown")
+        || lower.contains("certificate_unknown")
+        || lower.contains("unknownca")
+        || lower.contains("unknown_ca")
+        || lower.contains("badcertificate")
+        || lower.contains("bad_certificate")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1027,6 +1043,13 @@ mod tests {
             ctx.note_handshake_fail("www.doubao.com");
         }
         assert!(!ctx.is_pinned("www.doubao.com"));
+
+        // 客户端 TLS 证书拒绝告警应被纳入降级样本
+        assert!(is_client_tls_reject("received fatal alert: CertificateUnknown"));
+        assert!(is_client_tls_reject("received fatal alert: UnknownCA"));
+        assert!(is_client_tls_reject("received fatal alert: BadCertificate"));
+        assert!(is_client_tls_reject("os error 10053"));
+        assert!(!is_client_tls_reject("corrupt message"));
     }
 
     /// 假占位符（旧算法）设备字段应被刷新为当前算法值，且二次同步幂等

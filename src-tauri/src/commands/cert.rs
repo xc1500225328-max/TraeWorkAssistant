@@ -84,8 +84,9 @@ pub fn cert_status(_app: AppHandle, state: State<AppState>) -> CertStatus {
     // Chrome/Edge 走 Windows 证书 API，HKLM 与 HKCU Root 合并参与链验证，
     // 任一命中即视为已安装（HKCU 降级安装的用户态路径）；检测实现收口至
     // device_proxy::ca::installed_in_windows_root（与代理启动日志同源）
-    let installed = crate::device_proxy::ca::installed_in_windows_root();
-    let ca_exists = state.path("certs").join("ca.cer").is_file();
+    let certs_dir = state.path("certs");
+    let installed = crate::device_proxy::ca::installed_in_windows_root_matching(&certs_dir);
+    let ca_exists = certs_dir.join("ca.cer").is_file();
     CertStatus {
         installed,
         ca_exists,

@@ -2244,9 +2244,19 @@ pub(super) fn run_trae_stream(
         // F-77 账号级在途计数：取号即绑定（换号时 bind_account 自动解绑旧账号）。
         // 审查 P1-4 TOCTOU 收紧：普通候选 CAS 复核「在途 < 并发上限」，已满则
         // 不发起请求换下一候选（不计错误不冷却）；over_limit 候选（专一/粘性
-        // 锁定、busy_fallback 降级）保留原无条件绑定语义
+        // 锁定、busy_fallback 降级）在触发同号超并发前短等槽位释放（防 DSH 主对话 +
+        // 自动标题双并发瞬间打穿小号池 Trae 限流），超时后保留原无条件绑定语义
         let bound = if picked.over_limit {
-            guard = guard.bind_account(state.pool.inflight_handle(&picked.uid));
+            let acct_inflight = state.pool.inflight_handle(&picked.uid);
+            if !wait_trae_busy_slot(&acct_inflight, state.pool.concurrency_limit(), || tx.is_closed()) {
+                let uid = last_bound_uid.as_deref().unwrap_or("none");
+                state.record_usage(
+                    false, model, uid, key_id, false, true,
+                    start_ts.elapsed().as_millis() as u64, 0, 0,
+                );
+                return;
+            }
+            guard = guard.bind_account(acct_inflight);
             true
         } else {
             guard.bind_account_cas(
@@ -2504,7 +2514,17 @@ pub(super) fn run_trae_stream(
                         }
                         let kind = classify_solo_error(code, &msg);
                         if kind != ErrKind::None {
-                            state.pool.note_error(&win_uid, kind);
+                            if is_trae_transient_rate_limit(kind, &msg) {
+                                // Trae 瞬态限流（如 `exceeded the rate limit`）多为秒级突刺/并发限频：
+                                // 改用 8s 短让位冷却，避免 2 账号小池在十几秒内被 60s 硬冷却轮番冻空
+                                state.pool.note_error_short(
+                                    &win_uid,
+                                    ErrKind::SoftRate,
+                                    TRAE_TRANSIENT_RATE_COOLDOWN_SECS,
+                                );
+                            } else {
+                                state.pool.note_error(&win_uid, kind);
+                            }
                             *safe_lock(&state.last_error) =
                                 Some(format!("uid={} code={} msg={}", win_uid, code, msg));
                             // issue #67：硬冷却/禁用类错误解绑该账号粘性
@@ -2992,7 +3012,9 @@ async fn run_trae_aggregate_inner(
             // 锁定、busy_fallback 降级）保留原无条件绑定语义。
             // active_uid 仅在绑定成功后更新（CAS 拒绝的候选不得污染「当前账号」展示）
             let bound = if picked.over_limit {
-                guard = guard.bind_account(state.pool.inflight_handle(&picked.uid));
+                let acct_inflight = state.pool.inflight_handle(&picked.uid);
+                let _ = wait_trae_busy_slot(&acct_inflight, state.pool.concurrency_limit(), || false);
+                guard = guard.bind_account(acct_inflight);
                 true
             } else {
                 guard.bind_account_cas(
@@ -3177,7 +3199,15 @@ async fn run_trae_aggregate_inner(
                                 // 请求级错误（ErrKind::None）不计账号错误——与流式路径
                                 // 守卫一致；误计会在连续 3 次后熔断健康账号
                                 if kind != ErrKind::None {
-                                    state.pool.note_error(&picked.uid, kind);
+                                    if is_trae_transient_rate_limit(kind, &msg) {
+                                        state.pool.note_error_short(
+                                            &picked.uid,
+                                            ErrKind::SoftRate,
+                                            TRAE_TRANSIENT_RATE_COOLDOWN_SECS,
+                                        );
+                                    } else {
+                                        state.pool.note_error(&picked.uid, kind);
+                                    }
                                     // issue #67：硬冷却/禁用类错误解绑该账号粘性
                                     if kind.unbinds_sticky() {
                                         state.trae_sticky.unbind_uid(&picked.uid);
@@ -4087,6 +4117,50 @@ fn safe_slice(s: &str, n: usize) -> &str {
     &s[..cut]
 }
 
+/// Trae 流内瞬态限流短让位冷却秒数：替代 SoftRate 默认 60s 硬冻，防止 2 账号小池在
+/// 上游短时突刺/并发限流下十几秒内全部冻结导致 503 no healthy account available。
+const TRAE_TRANSIENT_RATE_COOLDOWN_SECS: i64 = 8;
+
+/// Trae 全忙降级时的单号槽位最大排队等待时长（防 DSH 主对话 + 自动标题双并发瞬间对撞同一号）。
+const TRAE_BUSY_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(6);
+const TRAE_BUSY_WAIT_STEP: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// 判断 Trae SOLO 流内错误是否属于秒级可恢复的瞬态限流（走短冷却让位，而非 60s 整号硬冻）。
+fn is_trae_transient_rate_limit(kind: ErrKind, msg: &str) -> bool {
+    if kind != ErrKind::SoftRate {
+        return false;
+    }
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("exceeded the rate limit")
+        || lower.contains("rate limit")
+        || lower.contains("too many requests")
+        || msg.contains("请稍后重试")
+}
+
+/// 当 `busy_fallback` 命中已达单号并发上限的 Trae 账号时，短等在途槽位释放（最多 6s）。
+/// 返回 `false` 表示等待期间客户端已断连（调用方直接中止，不发起上游请求）。
+fn wait_trae_busy_slot(
+    inflight: &std::sync::Arc<std::sync::atomic::AtomicU32>,
+    limit: u32,
+    is_closed: impl Fn() -> bool,
+) -> bool {
+    if limit == 0 || inflight.load(std::sync::atomic::Ordering::Relaxed) < limit {
+        return true;
+    }
+    let deadline = std::time::Instant::now() + TRAE_BUSY_WAIT_MAX;
+    while inflight.load(std::sync::atomic::Ordering::Relaxed) >= limit {
+        if is_closed() {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        std::thread::sleep((deadline - now).min(TRAE_BUSY_WAIT_STEP));
+    }
+    !is_closed()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4978,5 +5052,33 @@ mod tests {
         assert_eq!(fmt_size_human(32 << 20), "32MB");
         assert_eq!(fmt_size_human((32 << 20) + 512), "32768KiB");
         assert_eq!(fmt_size_human(256 << 10), "256KiB");
+    }
+
+    #[test]
+    fn trae_transient_rate_limit_and_busy_slot_wait() {
+        assert!(is_trae_transient_rate_limit(
+            ErrKind::SoftRate,
+            "We're sorry, your requests have exceeded the rate limit. Please wait and try again later."
+        ));
+        assert!(is_trae_transient_rate_limit(
+            ErrKind::SoftRate,
+            "模型请求失败，请稍后重试"
+        ));
+        assert!(!is_trae_transient_rate_limit(
+            ErrKind::HardCredit,
+            "We're sorry, your requests have exceeded the rate limit."
+        ));
+        assert!(!is_trae_transient_rate_limit(
+            ErrKind::SoftRate,
+            "daily quota exhausted"
+        ));
+
+        // 槽位未满时立即放行；客户端已断连且槽位已满时快速返回 false
+        let counter = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        assert!(wait_trae_busy_slot(&counter, 1, || false));
+        counter.store(1, std::sync::atomic::Ordering::Relaxed);
+        assert!(!wait_trae_busy_slot(&counter, 1, || true));
+        // limit=0 不限并发，立即放行
+        assert!(wait_trae_busy_slot(&counter, 0, || false));
     }
 }
