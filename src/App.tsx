@@ -45,6 +45,7 @@ import MiniMaxOverview from './pages/minimax/MiniMaxOverview';
 import MiniMaxAccounts from './pages/minimax/MiniMaxAccounts';
 import MiniMaxCheckin from './pages/minimax/MiniMaxCheckin';
 import MiniMaxApiService from './pages/minimax/MiniMaxApiService';
+import MiniMaxSettings from './pages/minimax/MiniMaxSettings';
 import RaccoonOverview from './pages/raccoon/RaccoonOverview';
 import RaccoonAccounts from './pages/raccoon/RaccoonAccounts';
 import RaccoonCheckin from './pages/raccoon/RaccoonCheckin';
@@ -137,6 +138,8 @@ function renderView(view: string) {
       return <MiniMaxCheckin />;
     case 'minimax-api-service':
       return <MiniMaxApiService />;
+    case 'minimax-settings':
+      return <MiniMaxSettings />;
     case 'raccoon-overview':
       return <RaccoonOverview />;
     case 'raccoon-accounts':

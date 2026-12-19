@@ -6,7 +6,9 @@ use tauri::State;
 
 use crate::commands::api_server::{sync_minimax_pool_if_running, ApiServerRuntime};
 use crate::state::AppState;
-use crate::tasks::minimax_common::{self as mm, MiniMaxAccountView, MiniMaxModelInfo};
+use crate::tasks::minimax_common::{
+    self as mm, MiniMaxAccountView, MiniMaxModelInfo, MiniMaxRefreshBatchResult, MiniMaxSettings,
+};
 
 #[tauri::command(async)]
 pub fn minimax_accounts_list(state: State<AppState>) -> Result<Vec<MiniMaxAccountView>, String> {
@@ -121,22 +123,42 @@ pub struct MiniMaxPoolConfig {
     pub account_count: usize,
     pub enabled_account_count: usize,
     pub model_count: usize,
+    pub strategy: String,
+    pub account_concurrency_limit: u32,
+    pub reserve_credits: Option<f64>,
+    pub reserve_credits_global: f64,
 }
 
-fn pool_config(state: &AppState, enabled: bool) -> Result<MiniMaxPoolConfig, String> {
+fn pool_config(state: &AppState, row: &mm::MiniMaxPoolSettingsRow) -> Result<MiniMaxPoolConfig, String> {
     let rows = mm::accounts(state)?;
+    let reserve_credits_global =
+        crate::api_server::dispatch::load_policy(&state.data_dir).reserve_credits;
     Ok(MiniMaxPoolConfig {
-        enabled,
+        enabled: row.enabled,
         account_count: rows.len(),
         enabled_account_count: rows.iter().filter(|a| a.enabled).count(),
         model_count: mm::models(state)?.len(),
+        strategy: row.strategy.clone(),
+        account_concurrency_limit: row.account_concurrency_limit,
+        reserve_credits: row.reserve_credits,
+        reserve_credits_global,
     })
+}
+
+fn normalize_strategy(raw: &str) -> Result<String, String> {
+    let t = raw.trim().to_ascii_lowercase();
+    match t.as_str() {
+        "" => Ok(String::new()),
+        "expire_first" | "credit_first" | "fair_rotation" | "random" | "weighted" | "p2c" => Ok(t),
+        "fair" => Ok("fair_rotation".into()),
+        _ => Err(format!("不支持的调度策略：{raw}")),
+    }
 }
 
 #[tauri::command(async)]
 pub fn minimax_pool_config_get(state: State<AppState>) -> Result<MiniMaxPoolConfig, String> {
-    let enabled = mm::pool_enabled(&state.data_dir);
-    pool_config(&state, enabled)
+    let row = mm::load_pool_settings(&state.data_dir);
+    pool_config(&state, &row)
 }
 
 #[tauri::command(async)]
@@ -145,8 +167,76 @@ pub fn minimax_pool_config_set(
     runtime: State<Mutex<Option<ApiServerRuntime>>>,
     enabled: bool,
 ) -> Result<MiniMaxPoolConfig, String> {
-    let config = pool_config(&state, enabled)?;
     mm::set_pool_enabled(&state.data_dir, enabled)?;
+    let row = mm::load_pool_settings(&state.data_dir);
     sync_minimax_pool_if_running(&state, &runtime);
-    Ok(config)
+    pool_config(&state, &row)
+}
+
+#[tauri::command(async)]
+pub fn minimax_pool_config_update(
+    state: State<AppState>,
+    runtime: State<Mutex<Option<ApiServerRuntime>>>,
+    enabled: Option<bool>,
+    strategy: Option<String>,
+    account_concurrency_limit: Option<u32>,
+    reserve_credits: Option<f64>,
+    reset_reserve_credits: Option<bool>,
+) -> Result<MiniMaxPoolConfig, String> {
+    let mut row = mm::load_pool_settings(&state.data_dir);
+    if let Some(en) = enabled {
+        row.enabled = en;
+    }
+    if let Some(strat) = strategy {
+        row.strategy = normalize_strategy(&strat)?;
+    }
+    if let Some(limit) = account_concurrency_limit {
+        row.account_concurrency_limit = limit.min(32);
+    }
+    if reset_reserve_credits == Some(true) {
+        row.reserve_credits = None;
+    } else if let Some(v) = reserve_credits {
+        if !v.is_finite() || v < 0.0 {
+            return Err("保留积分必须为非负数字".into());
+        }
+        row.reserve_credits = Some(v);
+    }
+    mm::save_pool_settings(&state.data_dir, &row)?;
+    sync_minimax_pool_if_running(&state, &runtime);
+    pool_config(&state, &row)
+}
+
+#[tauri::command(async)]
+pub fn minimax_pool_clear_cooldowns(
+    runtime: State<Mutex<Option<ApiServerRuntime>>>,
+) -> Result<usize, String> {
+    let guard = runtime.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.as_ref() {
+        Some(rt) => Ok(rt.shared.minimax_pool.clear_cooldowns()),
+        None => Ok(0),
+    }
+}
+
+#[tauri::command(async)]
+pub fn minimax_settings_get(state: State<AppState>) -> MiniMaxSettings {
+    mm::load_settings(&state.data_dir)
+}
+
+#[tauri::command(async)]
+pub fn minimax_settings_set(
+    state: State<AppState>,
+    settings: MiniMaxSettings,
+) -> Result<MiniMaxSettings, String> {
+    mm::save_settings(&state.data_dir, &settings)
+}
+
+#[tauri::command]
+pub async fn minimax_refresh_tokens_all(
+    state: State<'_, AppState>,
+    runtime: State<'_, Mutex<Option<ApiServerRuntime>>>,
+) -> Result<MiniMaxRefreshBatchResult, String> {
+    let st = state.inner().clone();
+    let res = super::blocking(move || mm::refresh_tokens_all(&st)).await?;
+    sync_minimax_pool_if_running(&state, &runtime);
+    Ok(res)
 }

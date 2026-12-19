@@ -146,6 +146,11 @@ const TASKS: &[SchedTask] = &[
     SchedTask { key: "raccoon-credits", name: "小浣熊积分余额刷新", hhmm: "06:20", kind: "refresh" },
     SchedTask { key: "raccoon-catalog-sync", name: "小浣熊模型目录同步", hhmm: "05:55", kind: "models" },
     SchedTask { key: "raccoon-daily-check", name: "小浣熊每日积分巡检", hhmm: "09:30", kind: "fix" },
+    // MiniMax Code 后台任务：自动每日签到 / OAuth 凭证续期 / 积分余额刷新 / 模型目录同步
+    SchedTask { key: "minimax-checkin", name: "MiniMax 每日签到", hhmm: "09:15", kind: "checkin" },
+    SchedTask { key: "minimax-refresh", name: "MiniMax 凭证定时续期", hhmm: "06:25", kind: "refresh" },
+    SchedTask { key: "minimax-credits", name: "MiniMax 积分余额刷新", hhmm: "06:30", kind: "refresh" },
+    SchedTask { key: "minimax-catalog-sync", name: "MiniMax 模型目录同步", hhmm: "05:52", kind: "models" },
 ];
 
 /// 启动调度线程（main.rs setup 调用；启动 90s 后首跑，避开启动高峰）
@@ -304,6 +309,18 @@ fn sched_plan(st: &AppState, t: &SchedTask) -> SchedPlan {
         }
         "refresh" if t.key == "raccoon-credits" => {
             let hours = crate::tasks::raccoon_common::load_settings(&st.data_dir)
+                .credits_sync_interval_hours
+                .clamp(1, 24);
+            SchedPlan::EveryHours(i64::from(hours))
+        }
+        "refresh" if t.key == "minimax-refresh" => {
+            let hours = crate::tasks::minimax_common::load_settings(&st.data_dir)
+                .token_renew_interval_hours
+                .clamp(1, 24);
+            SchedPlan::EveryHours(i64::from(hours))
+        }
+        "refresh" if t.key == "minimax-credits" => {
+            let hours = crate::tasks::minimax_common::load_settings(&st.data_dir)
                 .credits_sync_interval_hours
                 .clamp(1, 24);
             SchedPlan::EveryHours(i64::from(hours))
@@ -557,6 +574,12 @@ fn effective_hhmm(st: &AppState, t: &SchedTask) -> String {
         "raccoon-daily-check" => {
             Some(crate::tasks::raccoon_common::load_settings(&st.data_dir).daily_check_hhmm)
         }
+        "minimax-checkin" => {
+            Some(crate::tasks::minimax_common::load_settings(&st.data_dir).checkin_hhmm)
+        }
+        "minimax-catalog-sync" => {
+            Some(crate::tasks::minimax_common::load_settings(&st.data_dir).catalog_sync_hhmm)
+        }
         _ => None,
     };
     let Some(v) = configured else {
@@ -636,6 +659,11 @@ fn enabled(st: &AppState, key: &str) -> bool {
         "raccoon-credits" => crate::tasks::raccoon_common::load_settings(&st.data_dir).credits_sync_enabled,
         "raccoon-catalog-sync" => crate::tasks::raccoon_common::load_settings(&st.data_dir).catalog_sync_enabled,
         "raccoon-daily-check" => crate::tasks::raccoon_common::load_settings(&st.data_dir).daily_check_enabled,
+        // MiniMax Code 后台定时任务（环境配置页可改；空池内部静默跳过）
+        "minimax-checkin" => crate::tasks::minimax_common::load_settings(&st.data_dir).auto_checkin,
+        "minimax-refresh" => crate::tasks::minimax_common::load_settings(&st.data_dir).token_renew_enabled,
+        "minimax-credits" => crate::tasks::minimax_common::load_settings(&st.data_dir).credits_sync_enabled,
+        "minimax-catalog-sync" => crate::tasks::minimax_common::load_settings(&st.data_dir).catalog_sync_enabled,
         // 其余任务幂等且低风险，恒开（Trae 签到 run_round 自带状态核验）
         _ => true,
     }
@@ -1318,6 +1346,76 @@ fn run_task(
                     "claimed": claimed,
                     "claimable": claimable.len(),
                 }))
+            }
+        }
+        // MiniMax Code 自动每日签到：空池静默跳过并打 skipped_empty_pool
+        "minimax-checkin" => {
+            let rows = super::minimax_common::accounts(st)?;
+            if rows.is_empty() {
+                Ok(json!({ "ok": true, "skipped": "无 MiniMax 账号", "skipped_empty_pool": true }))
+            } else {
+                let summary = super::minimax_checkin::run(st, None, true, |_| {})?;
+                if let Some(rt) = runtime {
+                    crate::commands::api_server::sync_minimax_pool_if_running(st, rt);
+                }
+                Ok(json!({
+                    "ok": true,
+                    "total": summary.total,
+                    "claimed": summary.claimed,
+                    "already": summary.already,
+                    "failed": summary.failed,
+                }))
+            }
+        }
+        // MiniMax Code 凭证定时续期：空池静默跳过
+        "minimax-refresh" => {
+            let rows = super::minimax_common::accounts(st)?;
+            if rows.is_empty() {
+                Ok(json!({ "ok": true, "skipped": "无 MiniMax 账号" }))
+            } else {
+                let res = super::minimax_common::refresh_tokens_all(st)?;
+                if let Some(rt) = runtime {
+                    crate::commands::api_server::sync_minimax_pool_if_running(st, rt);
+                }
+                Ok(json!({
+                    "ok": true,
+                    "total": res.total,
+                    "refreshed": res.refreshed,
+                    "failed": res.failed,
+                }))
+            }
+        }
+        // MiniMax Code 积分余额定时刷新：空池静默跳过
+        "minimax-credits" => {
+            let rows = super::minimax_common::accounts(st)?;
+            if rows.is_empty() {
+                Ok(json!({ "ok": true, "skipped": "无 MiniMax 账号" }))
+            } else {
+                let snaps: Vec<_> = rows
+                    .iter()
+                    .map(|a| super::minimax_common::credits(st, a))
+                    .collect();
+                if let Some(rt) = runtime {
+                    crate::commands::api_server::sync_minimax_pool_if_running(st, rt);
+                }
+                let ok_cnt = snaps.iter().filter(|s| s.error.is_none()).count();
+                Ok(json!({ "ok": true, "accounts": snaps.len(), "fetched": ok_cnt }))
+            }
+        }
+        // MiniMax Code 模型目录定时同步：空池静默跳过
+        "minimax-catalog-sync" => {
+            let rows = super::minimax_common::accounts(st)?;
+            if rows.is_empty() {
+                Ok(json!({ "ok": true, "skipped": "无 MiniMax 账号" }))
+            } else {
+                let zone = rows
+                    .iter()
+                    .find(|a| a.enabled)
+                    .or_else(|| rows.first())
+                    .map(|a| a.region.as_str())
+                    .unwrap_or("cn");
+                super::minimax_common::sync_models(st, zone)
+                    .map(|list| json!({ "ok": true, "models": list.len() }))
             }
         }
         // Buddy 国际版凭证兜底续期（lazy 48h）：无临期账号空转，全失败返 Err 冷却重试
@@ -2354,5 +2452,37 @@ mod tests {
         assert!(matches!(sched_plan(&st, cr()), SchedPlan::EveryHours(4)));
         assert!(matches!(sched_plan(&st, cat()), SchedPlan::Daily(ref h) if h == "06:30"));
         assert!(matches!(sched_plan(&st, daily()), SchedPlan::Skip));
+    }
+
+    #[test]
+    fn minimax_scheduler_plans_and_empty_pool_skips() {
+        let st = temp_state("minimax_sched");
+        let ci = || TASKS.iter().find(|t| t.key == "minimax-checkin").unwrap();
+        let rf = || TASKS.iter().find(|t| t.key == "minimax-refresh").unwrap();
+        let cr = || TASKS.iter().find(|t| t.key == "minimax-credits").unwrap();
+        let cat = || TASKS.iter().find(|t| t.key == "minimax-catalog-sync").unwrap();
+
+        assert!(matches!(sched_plan(&st, ci()), SchedPlan::Daily(ref h) if h == "09:15"));
+        assert!(matches!(sched_plan(&st, rf()), SchedPlan::EveryHours(6)));
+        assert!(matches!(sched_plan(&st, cr()), SchedPlan::EveryHours(2)));
+        assert!(matches!(sched_plan(&st, cat()), SchedPlan::Daily(ref h) if h == "05:52"));
+
+        for key in ["minimax-checkin", "minimax-refresh", "minimax-credits", "minimax-catalog-sync"] {
+            let v = run_task(key, &st, None, None).expect("空池应静默跳过");
+            assert_eq!(v.get("ok").and_then(Value::as_bool), Some(true));
+            assert!(v.get("skipped").and_then(Value::as_str).is_some());
+        }
+
+        let mut cfg = crate::tasks::minimax_common::load_settings(&st.data_dir);
+        cfg.auto_checkin = false;
+        cfg.token_renew_interval_hours = 3;
+        cfg.credits_sync_enabled = false;
+        cfg.catalog_sync_hhmm = "06:10".into();
+        crate::tasks::minimax_common::save_settings(&st.data_dir, &cfg).unwrap();
+
+        assert!(matches!(sched_plan(&st, ci()), SchedPlan::Skip));
+        assert!(matches!(sched_plan(&st, rf()), SchedPlan::EveryHours(3)));
+        assert!(matches!(sched_plan(&st, cr()), SchedPlan::Skip));
+        assert!(matches!(sched_plan(&st, cat()), SchedPlan::Daily(ref h) if h == "06:10"));
     }
 }

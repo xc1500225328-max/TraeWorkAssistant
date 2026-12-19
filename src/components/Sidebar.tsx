@@ -96,6 +96,7 @@ const MINIMAX_NAV: { key: ViewKey; label: string; icon: typeof Users }[] = [
   { key: 'minimax-accounts', label: '账号管理', icon: Users },
   { key: 'minimax-checkin', label: '每日签到', icon: PlayCircle },
   { key: 'minimax-api-service', label: '资源调度', icon: Server },
+  { key: 'minimax-settings', label: '环境配置', icon: Settings },
 ];
 
 /** 小浣熊（商汤 Raccoon）应用菜单（JWT/Cookie 导入 + 设备绑定/心跳 + 每日积分 + 网关资源调度） */

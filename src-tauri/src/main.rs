@@ -736,6 +736,11 @@ fn main() {
             commands::minimax::minimax_models_sync,
             commands::minimax::minimax_pool_config_get,
             commands::minimax::minimax_pool_config_set,
+            commands::minimax::minimax_pool_config_update,
+            commands::minimax::minimax_pool_clear_cooldowns,
+            commands::minimax::minimax_settings_get,
+            commands::minimax::minimax_settings_set,
+            commands::minimax::minimax_refresh_tokens_all,
             // 商汤小浣熊（XiaoRaccoon）
             commands::raccoon::raccoon_accounts_list,
             commands::raccoon::raccoon_account_import,

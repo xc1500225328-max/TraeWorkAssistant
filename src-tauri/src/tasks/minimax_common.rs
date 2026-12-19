@@ -13,6 +13,7 @@ use crate::{state::AppState, store, vault};
 pub(super) const ACCOUNTS: &str = "minimax_accounts";
 const MODELS: &str = "minimax_models";
 pub const POOL_CONFIG_KEY: &str = "minimax_pool_config";
+pub const SETTINGS_KEY: &str = "minimax_settings";
 const NS: &str = "minimax";
 pub const CLIENT_ID: &str = "mcode-public";
 pub const SCOPE: &str = "agent.default";
@@ -823,24 +824,184 @@ pub fn models(state: &AppState) -> Result<Vec<MiniMaxModelInfo>, String> {
     })
 }
 
-#[derive(Default, Serialize, Deserialize)]
-struct PoolSwitchRow {
-    #[serde(default)]
-    enabled: bool,
+fn default_minimax_concurrency() -> u32 {
+    1
 }
 
-/// 网关读取 MiniMax 上游总开关（与 `minimax_pool_config_get/set` 同源）。
-pub fn pool_enabled(data_dir: &Path) -> bool {
+fn default_mm_true() -> bool {
+    true
+}
+
+fn default_mm_checkin_hhmm() -> String {
+    "09:15".into()
+}
+
+fn default_mm_renew_hours() -> u32 {
+    6
+}
+
+fn default_mm_credits_hours() -> u32 {
+    2
+}
+
+fn default_mm_catalog_hhmm() -> String {
+    "05:52".into()
+}
+
+/// MiniMax 网关上游池配置（落库 `minimax_pool_config`，兼容旧版仅含 `enabled` 的 JSON）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MiniMaxPoolSettingsRow {
+    #[serde(default)]
+    pub enabled: bool,
+    /// 调度策略：空串 = 跟随全局 / expire_first / credit_first / fair_rotation / random / weighted / p2c
+    #[serde(default)]
+    pub strategy: String,
+    /// 单账号并发上限（默认 1；0 = 不限）
+    #[serde(default = "default_minimax_concurrency")]
+    pub account_concurrency_limit: u32,
+    /// 池级保留积分（None = 跟随全局 dispatch_policy.reserve_credits）
+    #[serde(default)]
+    pub reserve_credits: Option<f64>,
+}
+
+impl Default for MiniMaxPoolSettingsRow {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            strategy: String::new(),
+            account_concurrency_limit: default_minimax_concurrency(),
+            reserve_credits: None,
+        }
+    }
+}
+
+pub fn load_pool_settings(data_dir: &Path) -> MiniMaxPoolSettingsRow {
     store::db(data_dir)
         .kv_get_raw_checked(POOL_CONFIG_KEY)
         .ok()
         .flatten()
-        .and_then(|raw| serde_json::from_str::<PoolSwitchRow>(&raw).ok())
-        .map_or(false, |s| s.enabled)
+        .and_then(|raw| serde_json::from_str::<MiniMaxPoolSettingsRow>(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_pool_settings(data_dir: &Path, row: &MiniMaxPoolSettingsRow) -> Result<(), String> {
+    store::db(data_dir).kv_set(POOL_CONFIG_KEY, row)
+}
+
+/// 网关读取 MiniMax 上游总开关（与 `minimax_pool_config_get/set` 同源）。
+pub fn pool_enabled(data_dir: &Path) -> bool {
+    load_pool_settings(data_dir).enabled
 }
 
 pub fn set_pool_enabled(data_dir: &Path, enabled: bool) -> Result<(), String> {
-    store::db(data_dir).kv_set(POOL_CONFIG_KEY, &PoolSwitchRow { enabled })
+    let mut row = load_pool_settings(data_dir);
+    row.enabled = enabled;
+    save_pool_settings(data_dir, &row)
+}
+
+/// MiniMax 环境与后台调度配置（落库 `minimax_settings`）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MiniMaxSettings {
+    #[serde(default = "default_mm_true")]
+    pub auto_checkin: bool,
+    #[serde(default = "default_mm_checkin_hhmm")]
+    pub checkin_hhmm: String,
+    #[serde(default = "default_mm_true")]
+    pub token_renew_enabled: bool,
+    #[serde(default = "default_mm_renew_hours")]
+    pub token_renew_interval_hours: u32,
+    #[serde(default = "default_mm_true")]
+    pub credits_sync_enabled: bool,
+    #[serde(default = "default_mm_credits_hours")]
+    pub credits_sync_interval_hours: u32,
+    #[serde(default = "default_mm_true")]
+    pub catalog_sync_enabled: bool,
+    #[serde(default = "default_mm_catalog_hhmm")]
+    pub catalog_sync_hhmm: String,
+    #[serde(default)]
+    pub diag_enabled: bool,
+}
+
+impl Default for MiniMaxSettings {
+    fn default() -> Self {
+        Self {
+            auto_checkin: true,
+            checkin_hhmm: default_mm_checkin_hhmm(),
+            token_renew_enabled: true,
+            token_renew_interval_hours: default_mm_renew_hours(),
+            credits_sync_enabled: true,
+            credits_sync_interval_hours: default_mm_credits_hours(),
+            catalog_sync_enabled: true,
+            catalog_sync_hhmm: default_mm_catalog_hhmm(),
+            diag_enabled: false,
+        }
+    }
+}
+
+pub fn load_settings(data_dir: &Path) -> MiniMaxSettings {
+    let mut s = store::db(data_dir)
+        .kv_get_raw_checked(SETTINGS_KEY)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<MiniMaxSettings>(&raw).ok())
+        .unwrap_or_default();
+    s.token_renew_interval_hours = s.token_renew_interval_hours.clamp(1, 24);
+    s.credits_sync_interval_hours = s.credits_sync_interval_hours.clamp(1, 24);
+    if !super::raccoon_common::is_valid_hhmm(&s.checkin_hhmm) {
+        s.checkin_hhmm = default_mm_checkin_hhmm();
+    }
+    if !super::raccoon_common::is_valid_hhmm(&s.catalog_sync_hhmm) {
+        s.catalog_sync_hhmm = default_mm_catalog_hhmm();
+    }
+    s
+}
+
+pub fn save_settings(data_dir: &Path, input: &MiniMaxSettings) -> Result<MiniMaxSettings, String> {
+    let checkin_hhmm = input.checkin_hhmm.trim().to_string();
+    if !super::raccoon_common::is_valid_hhmm(&checkin_hhmm) {
+        return Err(format!("签到时刻格式无效：{checkin_hhmm}（应为 HH:MM）"));
+    }
+    let catalog_hhmm = input.catalog_sync_hhmm.trim().to_string();
+    if !super::raccoon_common::is_valid_hhmm(&catalog_hhmm) {
+        return Err(format!("模型同步时刻格式无效：{catalog_hhmm}（应为 HH:MM）"));
+    }
+    let normalized = MiniMaxSettings {
+        auto_checkin: input.auto_checkin,
+        checkin_hhmm,
+        token_renew_enabled: input.token_renew_enabled,
+        token_renew_interval_hours: input.token_renew_interval_hours.clamp(1, 24),
+        credits_sync_enabled: input.credits_sync_enabled,
+        credits_sync_interval_hours: input.credits_sync_interval_hours.clamp(1, 24),
+        catalog_sync_enabled: input.catalog_sync_enabled,
+        catalog_sync_hhmm: catalog_hhmm,
+        diag_enabled: input.diag_enabled,
+    };
+    store::db(data_dir).kv_set(SETTINGS_KEY, &normalized)?;
+    Ok(normalized)
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct MiniMaxRefreshBatchResult {
+    pub total: usize,
+    pub refreshed: usize,
+    pub failed: usize,
+}
+
+/// 批量刷新全部启用且带 refresh_token 的 MiniMax 账号凭证。
+pub fn refresh_tokens_all(state: &AppState) -> Result<MiniMaxRefreshBatchResult, String> {
+    let rows = accounts(state)?;
+    let mut out = MiniMaxRefreshBatchResult::default();
+    for row in rows {
+        if !row.enabled || !row.has_refresh_token {
+            continue;
+        }
+        out.total += 1;
+        match refresh_token(state, &row.id) {
+            Ok(_) => out.refreshed += 1,
+            Err(_) => out.failed += 1,
+        }
+    }
+    Ok(out)
 }
 
 /// 网关按目录读取账号列表（不依赖 AppState）。
@@ -1099,5 +1260,57 @@ mod tests {
         assert_eq!(items[0].supports_tool_call, Some(true));
         assert_eq!(items[0].supports_reasoning, Some(false));
         assert!(catalog(&json!({})).is_none());
+    }
+
+    #[test]
+    fn minimax_pool_settings_and_env_settings_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "aiwork_minimax_cfg_test_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        store::db(&dir)
+            .kv_set(POOL_CONFIG_KEY, &json!({ "enabled": true }))
+            .unwrap();
+        let row = load_pool_settings(&dir);
+        assert!(row.enabled);
+        assert_eq!(row.strategy, "");
+        assert_eq!(row.account_concurrency_limit, 1);
+        assert_eq!(row.reserve_credits, None);
+
+        save_pool_settings(
+            &dir,
+            &MiniMaxPoolSettingsRow {
+                enabled: true,
+                strategy: "p2c".into(),
+                account_concurrency_limit: 4,
+                reserve_credits: Some(25.0),
+            },
+        )
+        .unwrap();
+        set_pool_enabled(&dir, false).unwrap();
+        let after = load_pool_settings(&dir);
+        assert!(!after.enabled);
+        assert_eq!(after.strategy, "p2c");
+        assert_eq!(after.account_concurrency_limit, 4);
+        assert_eq!(after.reserve_credits, Some(25.0));
+
+        let def = load_settings(&dir);
+        assert!(def.auto_checkin);
+        assert_eq!(def.checkin_hhmm, "09:15");
+        let mut bad = def.clone();
+        bad.checkin_hhmm = "99:00".into();
+        assert!(save_settings(&dir, &bad).is_err());
+
+        let mut good = def;
+        good.token_renew_interval_hours = 0;
+        good.credits_sync_interval_hours = 100;
+        good.catalog_sync_hhmm = "06:00".into();
+        good.diag_enabled = true;
+        let saved = save_settings(&dir, &good).unwrap();
+        assert_eq!(saved.token_renew_interval_hours, 1);
+        assert_eq!(saved.credits_sync_interval_hours, 24);
+        assert_eq!(load_settings(&dir), saved);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -237,6 +237,7 @@ pub async fn do_start(
         reserve_global,
     ));
     apply_raccoon_pool_settings(&state.data_dir, &raccoon_pool, &pool_cfg.strategy, reserve_global);
+    apply_minimax_pool_settings(&state.data_dir, &minimax_pool, &pool_cfg.strategy, reserve_global);
     let (pool_count, wb_uids_len, wb_accounts_total, qoder_count, codearts_count) =
         match apply_pool_snapshot(state, &pool, &wb_pool, &qoder_pool, &buddy_ai_pool, &codearts_pool) {
             Ok(t) => t,
@@ -1918,6 +1919,14 @@ pub fn reload_pools_if_running(
         crate::tasks::minimax_common::pool_enabled(&state.data_dir),
         std::sync::atomic::Ordering::Relaxed,
     );
+    let mm_global_strategy = load_pool_file(&state.data_dir).strategy;
+    let mm_reserve_global = crate::api_server::dispatch::load_policy(&state.data_dir).reserve_credits;
+    apply_minimax_pool_settings(
+        &state.data_dir,
+        &shared.minimax_pool,
+        &mm_global_strategy,
+        mm_reserve_global,
+    );
     shared
         .raccoon_pool
         .sync_from_raccoon(&crate::tasks::raccoon_common::accounts_for_dir(&state.data_dir));
@@ -1941,6 +1950,24 @@ pub fn reload_pools_if_running(
     );
 }
 
+/// 将 `minimax_pool_config` 中的策略 / 并发上限 / 保留积分热应用到运行中的 MiniMax 池。
+fn apply_minimax_pool_settings(
+    data_dir: &std::path::Path,
+    minimax_pool: &ApiPool,
+    global_strategy: &str,
+    reserve_global: f64,
+) {
+    let cfg = crate::tasks::minimax_common::load_pool_settings(data_dir);
+    let raw_strategy = if cfg.strategy.trim().is_empty() {
+        global_strategy
+    } else {
+        cfg.strategy.as_str()
+    };
+    minimax_pool.set_strategy(crate::api_server::pool::PoolStrategy::parse(raw_strategy));
+    minimax_pool.set_concurrency_limit(cfg.account_concurrency_limit);
+    minimax_pool.set_reserve_credits(effective_reserve(cfg.reserve_credits, reserve_global));
+}
+
 /// 网关运行中热同步 MiniMax Code 账号池与总开关（服务未运行时为 no-op）。
 pub fn sync_minimax_pool_if_running(
     state: &AppState,
@@ -1954,6 +1981,14 @@ pub fn sync_minimax_pool_if_running(
     shared.minimax_enabled.store(
         crate::tasks::minimax_common::pool_enabled(&state.data_dir),
         std::sync::atomic::Ordering::Relaxed,
+    );
+    let global_strategy = load_pool_file(&state.data_dir).strategy;
+    let reserve_global = crate::api_server::dispatch::load_policy(&state.data_dir).reserve_credits;
+    apply_minimax_pool_settings(
+        &state.data_dir,
+        &shared.minimax_pool,
+        &global_strategy,
+        reserve_global,
     );
 }
 

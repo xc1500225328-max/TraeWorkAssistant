@@ -76,6 +76,7 @@ import type {
   MiniMaxCreditSnapshot,
   MiniMaxModelInfo,
   MiniMaxPoolConfig,
+  MiniMaxSettings,
   RaccoonAccountView,
   RaccoonHealthResult,
   RaccoonCreditSnapshot,
@@ -1470,6 +1471,19 @@ export const api = {
     poolConfigGet: () => invoke<MiniMaxPoolConfig>('minimax_pool_config_get'),
     poolConfigSet: (enabled: boolean) =>
       invoke<MiniMaxPoolConfig>('minimax_pool_config_set', { enabled }),
+    poolConfigUpdate: (p: {
+      enabled?: boolean | null;
+      strategy?: string | null;
+      accountConcurrencyLimit?: number | null;
+      reserveCredits?: number | null;
+      resetReserveCredits?: boolean | null;
+    }) => invoke<MiniMaxPoolConfig>('minimax_pool_config_update', p),
+    poolClearCooldowns: () => invoke<number>('minimax_pool_clear_cooldowns'),
+    settingsGet: () => invoke<MiniMaxSettings>('minimax_settings_get'),
+    settingsSet: (settings: MiniMaxSettings) =>
+      invoke<MiniMaxSettings>('minimax_settings_set', { settings }),
+    refreshTokensAll: () =>
+      invoke<{ total: number; refreshed: number; failed: number }>('minimax_refresh_tokens_all'),
     onCheckinProgress: async (cb: (line: string) => void): Promise<UnlistenFn> =>
       listen<string>('minimax-checkin-progress', (ev) => cb(ev.payload)),
   },

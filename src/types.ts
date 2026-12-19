@@ -48,6 +48,7 @@ export type ViewKey =
   | 'minimax-accounts'
   | 'minimax-checkin'
   | 'minimax-api-service'
+  | 'minimax-settings'
   // 小浣熊（商汤 Raccoon）应用页面（一等平台：JWT/Cookie 导入 + 设备绑定/心跳 + 每日积分状态 + 网关资源调度）
   | 'raccoon-overview'
   | 'raccoon-accounts'
@@ -843,6 +844,22 @@ export interface MiniMaxPoolConfig {
   account_count: number;
   enabled_account_count: number;
   model_count: number;
+  strategy: string; // '' 跟随全局 | 'expire_first' | 'credit_first' | 'fair_rotation' | 'random' | 'weighted' | 'p2c'
+  account_concurrency_limit: number; // 默认 1，0 = 不限
+  reserve_credits: number | null; // null = 跟随全局
+  reserve_credits_global: number; // 全局保留积分回显
+}
+
+export interface MiniMaxSettings {
+  auto_checkin: boolean; // 默认 true
+  checkin_hhmm: string; // HH:MM，默认 '09:15'
+  token_renew_enabled: boolean; // 默认 true
+  token_renew_interval_hours: number; // 1..=24，默认 6
+  credits_sync_enabled: boolean; // 默认 true
+  credits_sync_interval_hours: number; // 1..=24，默认 2
+  catalog_sync_enabled: boolean; // 默认 true
+  catalog_sync_hhmm: string; // HH:MM，默认 '05:52'
+  diag_enabled: boolean; // 默认 false
 }
 
 // ==================== 小浣熊（商汤 Raccoon）一等平台 DTO ====================
