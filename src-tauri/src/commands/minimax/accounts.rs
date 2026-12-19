@@ -1,7 +1,10 @@
-use serde::{Deserialize, Serialize};
+use std::sync::Mutex;
+
+use serde::Serialize;
 use serde_json::json;
 use tauri::State;
 
+use crate::commands::api_server::{sync_minimax_pool_if_running, ApiServerRuntime};
 use crate::state::AppState;
 use crate::tasks::minimax_common::{self as mm, MiniMaxAccountView, MiniMaxModelInfo};
 
@@ -13,6 +16,7 @@ pub fn minimax_accounts_list(state: State<AppState>) -> Result<Vec<MiniMaxAccoun
 #[tauri::command]
 pub async fn minimax_account_add_manual(
     state: State<'_, AppState>,
+    runtime: State<'_, Mutex<Option<ApiServerRuntime>>>,
     name: String,
     access_token: String,
     region: Option<String>,
@@ -21,23 +25,26 @@ pub async fn minimax_account_add_manual(
 ) -> Result<MiniMaxAccountView, String> {
     let zone = mm::region(region.as_deref())?;
     let st = state.inner().clone();
-    super::blocking(move || {
+    let res = super::blocking(move || {
         let body = json!({"access_token":access_token, "refresh_token":refresh_token});
         mm::import_account(&st, zone, &body, &name, note)
     })
-    .await
+    .await?;
+    sync_minimax_pool_if_running(&state, &runtime);
+    Ok(res)
 }
 
 #[tauri::command(async)]
 pub fn minimax_account_update(
     state: State<AppState>,
+    runtime: State<Mutex<Option<ApiServerRuntime>>>,
     id: String,
     name: Option<String>,
     note: Option<String>,
     enabled: Option<bool>,
     region: Option<String>,
 ) -> Result<MiniMaxAccountView, String> {
-    mm::update_account(&state, &id, |row| {
+    let res = mm::update_account(&state, &id, |row| {
         if let Some(zone) = region {
             let zone = mm::region(Some(&zone))?;
             if row.region != zone {
@@ -67,13 +74,21 @@ pub fn minimax_account_update(
             row.enabled = enabled;
         }
         Ok(())
-    })
+    })?;
+    sync_minimax_pool_if_running(&state, &runtime);
+    Ok(res)
 }
 
 #[tauri::command]
-pub async fn minimax_account_remove(state: State<'_, AppState>, id: String) -> Result<(), String> {
+pub async fn minimax_account_remove(
+    state: State<'_, AppState>,
+    runtime: State<'_, Mutex<Option<ApiServerRuntime>>>,
+    id: String,
+) -> Result<(), String> {
     let st = state.inner().clone();
-    super::blocking(move || mm::remove_account(&st, &id)).await
+    super::blocking(move || mm::remove_account(&st, &id)).await?;
+    sync_minimax_pool_if_running(&state, &runtime);
+    Ok(())
 }
 
 #[tauri::command]
@@ -100,13 +115,6 @@ pub async fn minimax_models_sync(
     super::blocking(move || mm::sync_models(&st, zone)).await
 }
 
-const CONFIG: &str = "minimax_pool_config";
-
-#[derive(Default, Serialize, Deserialize)]
-struct PoolSwitch {
-    enabled: bool,
-}
-
 #[derive(Serialize)]
 pub struct MiniMaxPoolConfig {
     pub enabled: bool,
@@ -127,16 +135,18 @@ fn pool_config(state: &AppState, enabled: bool) -> Result<MiniMaxPoolConfig, Str
 
 #[tauri::command(async)]
 pub fn minimax_pool_config_get(state: State<AppState>) -> Result<MiniMaxPoolConfig, String> {
-    let switch: PoolSwitch = mm::read_kv(&state, CONFIG)?;
-    pool_config(&state, switch.enabled)
+    let enabled = mm::pool_enabled(&state.data_dir);
+    pool_config(&state, enabled)
 }
 
 #[tauri::command(async)]
 pub fn minimax_pool_config_set(
     state: State<AppState>,
+    runtime: State<Mutex<Option<ApiServerRuntime>>>,
     enabled: bool,
 ) -> Result<MiniMaxPoolConfig, String> {
     let config = pool_config(&state, enabled)?;
-    crate::store::db(&state.data_dir).kv_set(CONFIG, &PoolSwitch { enabled })?;
+    mm::set_pool_enabled(&state.data_dir, enabled)?;
+    sync_minimax_pool_if_running(&state, &runtime);
     Ok(config)
 }

@@ -2,6 +2,7 @@ pub mod api_keys;
 pub mod api_logger;
 pub mod auth;
 pub mod codearts_route;
+pub mod minimax_route;
 pub mod config_cache;
 pub mod context_window;
 pub mod custom_lb;
@@ -219,6 +220,18 @@ pub struct ApiSharedState {
     pub codearts_pool_sticky_ttl_secs: std::sync::atomic::AtomicU64,
     /// CodeArts 指纹清洗开关（预留，精简版不消费）
     pub codearts_sanitize: std::sync::atomic::AtomicBool,
+    // ── MiniMax Code 上游（mavis Anthropic Messages 网关；OAuth 凭证）────────
+    /// MiniMax Code 独立账号池（凭证保存在 Vault，池内 jwt 槽位留空）
+    pub minimax_pool: ApiPool,
+    /// MiniMax Code 上游总开关（与 `minimax_pool_config` KV 同步）
+    pub minimax_enabled: std::sync::atomic::AtomicBool,
+    /// MiniMax Code 凭证解析回调（按账号 id 从 Vault 解析）
+    pub minimax_identity:
+        Option<Arc<dyn Fn(&str) -> Result<crate::tasks::minimax_common::MiniMaxCreds, String> + Send + Sync>>,
+    /// MiniMax Code 401 自动续期回调（复用 REFRESH 互斥锁轮转 refresh_token）
+    pub minimax_refresh: Option<
+        Arc<dyn Fn(&str, &str) -> Result<crate::tasks::minimax_common::MiniMaxCreds, String> + Send + Sync>,
+    >,
     // ── Buddy 国际版（buddy-ai）独立池（§3.4 隔离清单）─────────────────────
     /// buddy-ai 上游账号池：与 wb 池并列的独立池实例（§3.1 硬约束 1：禁止混居；
     /// 阶段 1 仅注册 + healthz selectable，dispatch 接线在阶段 2）
@@ -312,6 +325,10 @@ pub(crate) fn test_shared_state(data_dir: std::path::PathBuf) -> ApiSharedState 
         codearts_sticky: wb_sticky::StickyStore::default(),
         codearts_pool_sticky_ttl_secs: std::sync::atomic::AtomicU64::new(300),
         codearts_sanitize: std::sync::atomic::AtomicBool::new(true),
+        minimax_pool: pool::ApiPool::new(),
+        minimax_enabled: std::sync::atomic::AtomicBool::new(false),
+        minimax_identity: None,
+        minimax_refresh: None,
         trae_sticky: wb_sticky::StickyStore::default(),
         buddy_ai_pool: pool::ApiPool::new(),
         buddy_ai_enabled: std::sync::atomic::AtomicBool::new(false),
@@ -1274,6 +1291,10 @@ mod inflight_tests {
             codearts_sticky: wb_sticky::StickyStore::default(),
             codearts_pool_sticky_ttl_secs: std::sync::atomic::AtomicU64::new(300),
             codearts_sanitize: std::sync::atomic::AtomicBool::new(true),
+            minimax_pool: pool::ApiPool::new(),
+            minimax_enabled: std::sync::atomic::AtomicBool::new(false),
+            minimax_identity: None,
+            minimax_refresh: None,
             trae_sticky: wb_sticky::StickyStore::default(),
             buddy_ai_sticky: wb_sticky::StickyStore::default(),
             buddy_ai_hedge_threshold_ms: std::sync::atomic::AtomicU64::new(0),

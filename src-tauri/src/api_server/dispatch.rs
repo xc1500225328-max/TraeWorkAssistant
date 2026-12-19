@@ -37,12 +37,13 @@ pub fn default_priority() -> Vec<String> {
 /// 顺序，杜绝两处字面量漂移（unified_catalog 曾按 sources 插入序回退，buddy-ai
 /// 被插在 trae 之前与默认候选序不一致）。默认 priority 下尾部补全结果
 /// [buddy, trae, qoder, buddy-ai, codearts, custom]；custom 保持尾部兜底位。
-pub const POOL_FIXED_ORDER: [TargetPool; 6] = [
+pub const POOL_FIXED_ORDER: [TargetPool; 7] = [
     TargetPool::Buddy,
     TargetPool::Trae,
     TargetPool::Qoder,
     TargetPool::BuddyAi,
     TargetPool::CodeArts,
+    TargetPool::MiniMax,
     TargetPool::Custom,
 ];
 
@@ -66,6 +67,9 @@ pub enum TargetPool {
     /// CodeArts 上游（华为云码道，snap-access 推理网关；AK/SK 签名请求，
     /// 目录命中即源；开关默认关，用户在资源调度页显式开启）
     CodeArts,
+    /// MiniMax Code 上游（Anthropic Messages 协议，OAuth2 Device Flow 凭证，
+    /// 开关默认关，在「MiniMax Code → API 服务」显式开启）
+    MiniMax,
 }
 
 impl TargetPool {
@@ -77,6 +81,7 @@ impl TargetPool {
             TargetPool::Custom => "custom",
             TargetPool::Qoder => "qoder",
             TargetPool::CodeArts => "codearts",
+            TargetPool::MiniMax => "minimax",
         }
     }
 
@@ -87,6 +92,7 @@ impl TargetPool {
             "buddy-ai" => Some(TargetPool::BuddyAi),
             "qoder" => Some(TargetPool::Qoder),
             "codearts" => Some(TargetPool::CodeArts),
+            "minimax" => Some(TargetPool::MiniMax),
             // v3 拍板：custom 转正——前缀锁池（custom/xxx）与 per_model/priority
             // 写入 "custom" 随 parse 打通自然生效
             "custom" => Some(TargetPool::Custom),
@@ -261,6 +267,8 @@ pub enum DispatchError {
     QoderDisabled,
     /// 仅 CodeArts 源模型且 codearts_enabled=false（同 WbDisabled 语义镜像）
     CodeArtsDisabled,
+    /// 仅 MiniMax 源模型且 minimax_enabled=false
+    MiniMaxDisabled,
     /// 仅 Trae 源模型且 trae_enabled=false（同族镜像；Trae 开关默认开，
     /// 关闭属用户显式动作，与"池耗尽 503"区分开）
     TraeDisabled,
@@ -388,48 +396,51 @@ struct ModelSources {
     /// CodeArts 源：CodeArts 目录命中（Some(目录归一化 model_id)）；
     /// upstreamKey 等请求素材由执行路径经 codearts_catalog::resolve 再查
     codearts: Option<String>,
+    /// MiniMax Code 源：MiniMax 目录命中（Some(上游模型 id)）
+    minimax: Option<String>,
     /// custom 上游组（P1::find_enabled_all 结果，空 = 无 custom 源；v3 第四源：
     /// 与 buddy/trae/qoder 并列参与源集合判定与 fallback 管线，组内选路/熔断
     /// 由 custom_lb 在执行路径自理，pool_health 仅判「任一上游未熔断」）
     custom: Vec<super::custom_models::CustomModel>,
 }
 
+#[derive(Clone, Copy)]
+struct PoolFlags {
+    trae: bool,
+    wb: bool,
+    qoder: bool,
+    buddy_ai: bool,
+    codearts: bool,
+    minimax: bool,
+}
+
 impl ModelSources {
     /// 是否多源（≥2 个源存在，忽略开关状态）：跨池回退的前提。
     /// 可用源计数（感知开关状态）：智能调度重排与回退闸门用
     ///（BM-3：原 is_dual 家族计数已由本方法取代——Buddy/BuddyAi 独立失败域各自计数）
-    fn available_count(
-        &self,
-        trae_enabled: bool,
-        wb_enabled: bool,
-        qoder_enabled: bool,
-        buddy_ai_enabled: bool,
-        codearts_enabled: bool,
-    ) -> usize {
+    fn available_count(&self, f: PoolFlags) -> usize {
         let mut n = 0;
-        if self.trae && trae_enabled {
+        if self.trae && f.trae {
             n += 1;
         }
-        if self.buddy.is_some() && wb_enabled && !self.buddy_intl_only {
+        if self.buddy.is_some() && f.wb && !self.buddy_intl_only {
             n += 1;
         }
-        // buddy-ai 与 buddy 平级计数（同一 wb 目录源、独立池/开关）；仅 Intl
-        // 专属或 CN+Intl 双收录模型计入（审查修复 第2项：CN 专属模型不得静默
-        // 路由国际池，智能调度/换号回退闸门与 available 同口径）
         if self.buddy.is_some()
-            && buddy_ai_enabled
+            && f.buddy_ai
             && (self.buddy_intl_only || self.buddy_in_both)
         {
             n += 1;
         }
-        if self.qoder.is_some() && qoder_enabled {
+        if self.qoder.is_some() && f.qoder {
             n += 1;
         }
-        if self.codearts.is_some() && codearts_enabled {
+        if self.codearts.is_some() && f.codearts {
             n += 1;
         }
-        // custom 上游组（v3 第四源）：组非空即独立失败域计数（组内熔断细节由
-        // pool_health 判定，此处只算源存在性）
+        if self.minimax.is_some() && f.minimax {
+            n += 1;
+        }
         if !self.custom.is_empty() {
             n += 1;
         }
@@ -448,35 +459,24 @@ impl ModelSources {
             }
             TargetPool::Qoder => self.qoder.is_some(),
             TargetPool::CodeArts => self.codearts.is_some(),
+            TargetPool::MiniMax => self.minimax.is_some(),
             TargetPool::Custom => !self.custom.is_empty(),
         }
     }
 
-    /// 源是否可用（trae/buddy/qoder/custom 各感知自己的池状态；custom = 组非空）
-    fn available(
-        &self,
-        pool: TargetPool,
-        trae_enabled: bool,
-        wb_enabled: bool,
-        qoder_enabled: bool,
-        buddy_ai_enabled: bool,
-        codearts_enabled: bool,
-    ) -> bool {
+    /// 源是否可用（各池感知自己的开关状态；custom = 组非空）
+    fn available(&self, pool: TargetPool, f: PoolFlags) -> bool {
         match pool {
-            TargetPool::Trae => self.trae && trae_enabled,
-            // Intl 专属模型源不得路由 Buddy(CN) 池（审查修复：CN 上游无该模型 id）
-            TargetPool::Buddy => self.buddy.is_some() && wb_enabled && !self.buddy_intl_only,
-            // 审查修复（第2项）：仅 Intl 专属或 CN+Intl 双收录模型可走国际池——
-            // CN 专属模型即使国际档开启也不被智能调度/换号回退静默切国际上游
+            TargetPool::Trae => self.trae && f.trae,
+            TargetPool::Buddy => self.buddy.is_some() && f.wb && !self.buddy_intl_only,
             TargetPool::BuddyAi => {
                 self.buddy.is_some()
-                    && buddy_ai_enabled
+                    && f.buddy_ai
                     && (self.buddy_intl_only || self.buddy_in_both)
             }
-            TargetPool::Qoder => self.qoder.is_some() && qoder_enabled,
-            TargetPool::CodeArts => self.codearts.is_some() && codearts_enabled,
-            // v3：custom 为真源判定（原恒 false 仅为匹配穷尽）——组非空即可候选，
-            // 全熔断由 pool_health 拦截走 fallback
+            TargetPool::Qoder => self.qoder.is_some() && f.qoder,
+            TargetPool::CodeArts => self.codearts.is_some() && f.codearts,
+            TargetPool::MiniMax => self.minimax.is_some() && f.minimax,
             TargetPool::Custom => !self.custom.is_empty(),
         }
     }
@@ -543,6 +543,8 @@ fn bind_pool_order(b: &str) -> Vec<TargetPool> {
     } else if b == "codearts" {
         // CodeArts 绑定：CodeArts 优先，Buddy/Trae 兜底
         vec![TargetPool::CodeArts, TargetPool::Buddy, TargetPool::Trae]
+    } else if b == "minimax" {
+        vec![TargetPool::MiniMax, TargetPool::Buddy, TargetPool::Trae]
     } else {
         vec![TargetPool::Buddy, TargetPool::Trae]
     }
@@ -870,11 +872,12 @@ pub fn resolve_target(
     // ③⁻ CodeArts 源判定：目录 canonical 命中（upstream_key/model_id 由执行路径
     // 再查 codearts_catalog::resolve；此处只做源存在性与归一化 id 判定）
     let codearts_hit = crate::tasks::codearts_catalog::resolve(model).map(|(_, id)| id);
+    let minimax_hit = crate::tasks::minimax_common::resolve_model(&state.data_dir, model).map(|m| m.id);
     let trae_final = if buddy_hit.is_none() {
         if in_trae(model) {
             // 整名命中：真模型名透传，不做任何后缀剥离
             (model.to_string(), None, false)
-        } else if qoder_hit.is_some() || codearts_hit.is_some() {
+        } else if qoder_hit.is_some() || codearts_hit.is_some() || minimax_hit.is_some() {
             // Qoder / CodeArts 目录命中且整名未命中 Trae 列表：跳过后缀剥离，整名保留
             // （剥离只服务 WB/Trae 侧机制，此处剥离会把其专属模型改写为
             // 基名误路由 Trae）
@@ -918,18 +921,21 @@ pub fn resolve_target(
     // 只有全部目录都未命中才允许未知模型透传 Trae，避免纯 Custom 模型被截走。
     let custom = super::custom_models::find_enabled_all(&state.data_dir, model);
     let trae_hit = !trae_model_disabled
-        && ((buddy_hit.is_none() && qoder_hit.is_none() && codearts_hit.is_none() && custom.is_empty())
+        && ((buddy_hit.is_none()
+            && qoder_hit.is_none()
+            && codearts_hit.is_none()
+            && minimax_hit.is_none()
+            && custom.is_empty())
             || trae_list.iter().any(|m| canonical_id(&m.id) == canonical));
     let sources = ModelSources {
         buddy: buddy_hit,
-        // 审查修复：Intl 专属模型源（CN 目录未命中、Intl 目录命中）
         buddy_intl_only,
-        // 审查修复（第2项）：CN+Intl 双收录判定随源携带
         buddy_in_both,
         trae: trae_hit,
         trae_final,
         qoder: qoder_hit,
         codearts: codearts_hit,
+        minimax: minimax_hit,
         custom,
     };
 
@@ -943,56 +949,63 @@ pub fn resolve_target(
     let codearts_enabled = state
         .codearts_enabled
         .load(std::sync::atomic::Ordering::Relaxed);
-    // 仅 Buddy 源模型 + wb_enabled=false → 显式报错（§4.3：保持现有
-    // wb_upstream_disabled 语义；"关闭"与"不可用"是两个概念）。
-    // 三源扩展（p3-3 审查修复）：Qoder 源可用时 Buddy 关闭不构成"无源可用"，
-    // 不早退、交由下方选池路由 Qoder（与下方镜像判定的 buddy.is_none() 守卫对称）
-    // 审查修复（第3项）：早退门控与 available(BuddyAi) 同口径——仅 Intl 专属/
-    // 双收录模型在国际档开启时跳过早退走国际池；CN 专属模型即使国际档开启
-    // 仍报 WbDisabled（用户显式关闭 WB 上游的语义不被静默绕过）
+    let minimax_enabled = state
+        .minimax_enabled
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let flags = PoolFlags {
+        trae: trae_enabled,
+        wb: wb_enabled,
+        qoder: qoder_enabled,
+        buddy_ai: buddy_ai_enabled,
+        codearts: codearts_enabled,
+        minimax: minimax_enabled,
+    };
     if sources.buddy.is_some()
         && !sources.trae
         && !wb_enabled
-        && !sources.available(
-            TargetPool::BuddyAi,
-            trae_enabled,
-            wb_enabled,
-            qoder_enabled,
-            buddy_ai_enabled,
-            codearts_enabled,
-        )
+        && !sources.available(TargetPool::BuddyAi, flags)
         && !(sources.qoder.is_some() && qoder_enabled)
         && !(sources.codearts.is_some() && codearts_enabled)
+        && !(sources.minimax.is_some() && minimax_enabled)
         && sources.custom.is_empty()
     {
         return Err(DispatchError::WbDisabled);
     }
-    // 仅 Qoder 源模型 + qoder_enabled=false → 同语义镜像
     if sources.qoder.is_some()
         && !sources.trae
         && sources.buddy.is_none()
         && !qoder_enabled
         && sources.codearts.is_none()
+        && sources.minimax.is_none()
         && sources.custom.is_empty()
     {
         return Err(DispatchError::QoderDisabled);
     }
-    // 仅 CodeArts 源模型 + codearts_enabled=false → 同语义镜像
     if sources.codearts.is_some()
         && !sources.trae
         && sources.buddy.is_none()
         && sources.qoder.is_none()
         && !codearts_enabled
+        && sources.minimax.is_none()
         && sources.custom.is_empty()
     {
         return Err(DispatchError::CodeArtsDisabled);
     }
-    // 仅 Trae 源模型 + trae_enabled=false → 同族镜像（Trae 开关默认开，
-    // 关闭属用户显式动作，与"池耗尽 503"区分开）
+    if sources.minimax.is_some()
+        && !sources.trae
+        && sources.buddy.is_none()
+        && sources.qoder.is_none()
+        && sources.codearts.is_none()
+        && !minimax_enabled
+        && sources.custom.is_empty()
+    {
+        return Err(DispatchError::MiniMaxDisabled);
+    }
     if sources.trae
         && sources.buddy.is_none()
         && sources.qoder.is_none()
         && sources.codearts.is_none()
+        && sources.minimax.is_none()
         && !trae_enabled
         && sources.custom.is_empty()
     {
@@ -1064,7 +1077,7 @@ pub fn resolve_target(
                 // v4：粘性池必须属于当前有效链——用户改链移除节点后，TTL 内旧
                 // 粘性不得复活已移除节点
                 && order.contains(&pool)
-                && sources.available(pool, trae_enabled, wb_enabled, qoder_enabled, buddy_ai_enabled, codearts_enabled)
+                && sources.available(pool, flags)
                 && pool_healthy(state, pool, &sources, wb_enabled, key_allowed_for(pool).as_ref())
             {
                 // 审查 A-3：粘性命中也构建跨池回退链——粘性池耗尽后可移交下一池，
@@ -1079,7 +1092,7 @@ pub fn resolve_target(
                     for p in order.iter().copied() {
                         if p == pool
                             || sticky_chain.iter().any(|c| c.pool == p)
-                            || !sources.available(p, trae_enabled, wb_enabled, qoder_enabled, buddy_ai_enabled, codearts_enabled)
+                            || !sources.available(p, flags)
                             || !pool_healthy(state, p, &sources, wb_enabled, key_allowed_for(p).as_ref())
                         {
                             continue;
@@ -1099,7 +1112,7 @@ pub fn resolve_target(
                 // 首选池按当前生效候选序计算（已含 Key 绑定 / per_model / nodes /
                 // auto 展开），与主循环同口径；粘性池 ≠ 该首选时落日志
                 let policy_first = order.iter().copied().find(|p| {
-                    sources.available(*p, trae_enabled, wb_enabled, qoder_enabled, buddy_ai_enabled, codearts_enabled)
+                    sources.available(*p, flags)
                 });
                 if policy_first.map_or(true, |first| first != pool) {
                     state.logger.log_sched_event(&format!(
@@ -1148,7 +1161,7 @@ pub fn resolve_target(
     let preferred = order
         .iter()
         .copied()
-        .find(|p| sources.available(*p, trae_enabled, wb_enabled, qoder_enabled, buddy_ai_enabled, codearts_enabled));
+        .find(|p| sources.available(*p, flags));
 
     let mut fallback_from: Option<(TargetPool, FallbackReason)> = None;
     // issue #136 逐池归因：记录候选序中每个池的失败原因（unavailable / 账号不健康 /
@@ -1160,7 +1173,7 @@ pub fn resolve_target(
     let mut win: Option<(TargetPool, String, Option<String>, bool)> = None;
     let mut chain: Vec<PoolCandidate> = Vec::new();
     for (i, pool) in order.iter().copied().enumerate() {
-        if !sources.available(pool, trae_enabled, wb_enabled, qoder_enabled, buddy_ai_enabled, codearts_enabled) {
+        if !sources.available(pool, flags) {
             // 审查 F-3 修复：原 unavailable 二义（「上游开关未启用」与「该池无此
             // 模型源」混用），用户无从判断该开开关还是换模型——细分为
             // switch_off（源存在，去开开关）/ no_source（该池目录不含此模型）
@@ -1236,9 +1249,9 @@ pub fn resolve_target(
                 //（旧 is_dual 把已停用池也计入家族数）
                 let has_next = order[i + 1..]
                     .iter()
-                    .any(|p| sources.available(*p, trae_enabled, wb_enabled, qoder_enabled, buddy_ai_enabled, codearts_enabled));
+                    .any(|p| sources.available(*p, flags));
                 let can_fallback = policy.fallback
-                    && sources.available_count(trae_enabled, wb_enabled, qoder_enabled, buddy_ai_enabled, codearts_enabled) >= 2
+                    && sources.available_count(flags) >= 2
                     && has_next;
                 if !can_fallback {
                     // issue #136：提前终止（无更多回退目标）同样落逐池归因——实证
@@ -1408,6 +1421,7 @@ fn smart_pool_order(
     let buddy_ai_stats = state.buddy_ai_pool.stats();
     let qoder_stats = state.qoder_pool.stats();
     let codearts_stats = state.codearts_pool.stats();
+    let minimax_stats = state.minimax_pool.stats();
     // 倍率数据源：Buddy = wb 目录原始值（0 = 免费）；Trae = 官网同步声明值（None = 未声明）；
     // Qoder = 目录 credits 文本解析（"x0.1 credits" → 0.1）。
     // 各列表均为内存缓存，热路径零磁盘读
@@ -1464,6 +1478,7 @@ fn smart_pool_order(
             TargetPool::BuddyAi => (buddy_ai_stats, buddy_rate),
             TargetPool::Qoder => (qoder_stats, qoder_rate),
             TargetPool::CodeArts => (codearts_stats, codearts_rate),
+            TargetPool::MiniMax => (minimax_stats, None),
             // custom：到期 = i64::MAX 后置、倍率 = 组内最小 rate 正常参与、
             // 积分和 = f64::MIN（-total = f64::MAX，第三键后置）
             TargetPool::Custom => ((None, f64::MIN), custom_rate),
@@ -1622,6 +1637,12 @@ fn pool_health(
             }
             Ok(())
         }
+        TargetPool::MiniMax => {
+            if !state.minimax_pool.has_selectable_in(allowed, true) {
+                return Err(FallbackReason::NoHealthyAccount);
+            }
+            Ok(())
+        }
         // v3：custom 上游组健康判定——任一上游「未熔断且在 Key 白名单内」即可候选
         // （M-2 预检感知白名单，与 custom_lb::pick_upstream 执行侧同口径：白名单
         // 排除组内全部健康条目时判不健康走 fallback，避免执行侧 pick_next 返回
@@ -1670,6 +1691,7 @@ fn final_model_for(pool: TargetPool, sources: &ModelSources, request_model: &str
         TargetPool::Qoder => sources.qoder.clone().unwrap_or_default(),
         // CodeArts：目录归一化 model_id（执行路径据此 resolve 请求素材）
         TargetPool::CodeArts => sources.codearts.clone().unwrap_or_default(),
+        TargetPool::MiniMax => sources.minimax.clone().unwrap_or_default(),
         TargetPool::Custom => request_model.to_string(),
     }
 }
@@ -1683,6 +1705,7 @@ fn effort_for(pool: TargetPool, sources: &ModelSources) -> Option<String> {
         TargetPool::Qoder => None,
         // CodeArts：思考档位由执行路径按请求体注入（上游兼容 OpenAI reasoning_effort）
         TargetPool::CodeArts => None,
+        TargetPool::MiniMax => None,
         TargetPool::Custom => None,
     }
 }
@@ -1692,7 +1715,12 @@ fn effort_for(pool: TargetPool, sources: &ModelSources) -> Option<String> {
 fn max_mode_for(pool: TargetPool, sources: &ModelSources) -> bool {
     match pool {
         TargetPool::Trae => sources.trae_final.2,
-        TargetPool::Buddy | TargetPool::BuddyAi | TargetPool::Custom | TargetPool::Qoder | TargetPool::CodeArts => false,
+        TargetPool::Buddy
+        | TargetPool::BuddyAi
+        | TargetPool::Custom
+        | TargetPool::Qoder
+        | TargetPool::CodeArts
+        | TargetPool::MiniMax => false,
     }
 }
 
@@ -1727,6 +1755,7 @@ fn pool_sticky_ttl_secs(state: &ApiSharedState, pool: TargetPool) -> u64 {
         TargetPool::BuddyAi => &state.buddy_ai_pool_sticky_ttl_secs,
         TargetPool::Qoder => &state.qoder_pool_sticky_ttl_secs,
         TargetPool::CodeArts => &state.codearts_pool_sticky_ttl_secs,
+        TargetPool::MiniMax => &state.trae_pool_sticky_ttl_secs,
     };
     cell.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -1872,6 +1901,10 @@ mod tests {
             codearts_sticky: super::super::wb_sticky::StickyStore::default(),
             codearts_pool_sticky_ttl_secs: std::sync::atomic::AtomicU64::new(300),
             codearts_sanitize: AtomicBool::new(true),
+            minimax_pool: super::super::pool::ApiPool::new(),
+            minimax_enabled: AtomicBool::new(false),
+            minimax_identity: None,
+            minimax_refresh: None,
             listen_host: std::sync::Mutex::new("127.0.0.1".to_string()),
             custom_upstream_sticky: std::sync::Mutex::new(std::collections::HashMap::new()),
             custom_lb_counters: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -2055,10 +2088,19 @@ mod tests {
             trae_final: ("m".into(), None, false),
             qoder: Some("m".into()),
             codearts: Some("m".into()),
+            minimax: Some("m".into()),
             custom: vec![],
         };
+        let all_on = PoolFlags {
+            trae: true,
+            wb: true,
+            qoder: true,
+            buddy_ai: true,
+            codearts: true,
+            minimax: true,
+        };
         for pool in POOL_FIXED_ORDER {
-            assert_eq!(sources.available(pool, true, true, true, true, true), pool != TargetPool::Custom);
+            assert_eq!(sources.available(pool, all_on), pool != TargetPool::Custom);
         }
     }
 
@@ -2960,6 +3002,7 @@ mod tests {
             trae_final: ("m".into(), None, false),
             qoder: Some("qmodel".into()),
             codearts: None,
+            minimax: None,
             custom: Vec::new(),
         };
         let reason = pool_health(&f.state, TargetPool::Qoder, &sources, true, None)
@@ -3000,6 +3043,7 @@ mod tests {
             trae_final: ("m".into(), None, false),
             qoder: None,
             codearts: Some("camodel".into()),
+            minimax: None,
             custom: Vec::new(),
         };
         let reason = pool_health(&f.state, TargetPool::CodeArts, &sources, true, None)
@@ -3972,6 +4016,7 @@ mod tests {
             trae_final: (m.to_string(), None, false),
             qoder: None,
             codearts: None,
+            minimax: None,
             custom: Vec::new(),
         };
         let sources = mk_sources("kimi");
@@ -4325,6 +4370,7 @@ mod tests {
             trae_final: ("m".into(), None, false),
             qoder: None,
             codearts: Some("deepseek-v4.1-flash".into()),
+            minimax: None,
             custom: Vec::new(),
         };
         // 初始：池健康
@@ -4357,6 +4403,7 @@ mod tests {
             trae_final: ("m".into(), None, false),
             qoder: None,
             codearts: Some("deepseek-v4.1-flash".into()),
+            minimax: None,
             custom: Vec::new(),
         };
         let reason = pool_health(&f.state, TargetPool::CodeArts, &sources, true, None)
@@ -4366,6 +4413,31 @@ mod tests {
             FallbackReason::NoHealthyAccount,
             "空池（无账号）应判 NoHealthyAccount，不是 PoolCooling"
         );
+    }
+
+    #[test]
+    fn t49_minimax_dispatch_disabled_and_enabled() {
+        let f = fixture(&[], None, None);
+        // 开关关闭时请求 MiniMax 专属模型应明确报 MiniMaxDisabled
+        let err = f.resolve("MiniMax-M4").unwrap_err();
+        assert_eq!(err, DispatchError::MiniMaxDisabled);
+
+        // 开启开关并同步健康账号后可命中 TargetPool::MiniMax
+        f.state
+            .minimax_enabled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        f.state
+            .minimax_pool
+            .sync_from_minimax(&[crate::tasks::minimax_common::MiniMaxAccountView {
+                id: "mm-1".into(),
+                name: "mm-cn".into(),
+                region: "cn".into(),
+                enabled: true,
+                ..Default::default()
+            }]);
+        let res = f.resolve("minimax-m4").expect("开启后应路由到 MiniMax 池");
+        assert_eq!(res.pool, TargetPool::MiniMax);
+        assert_eq!(res.model, "MiniMax-M4");
     }
 
     /// 仅 Qoder 源模型（MiniMax-M3.1-Flash 为 Qoder 目录独有；Sonus 已按产品决策

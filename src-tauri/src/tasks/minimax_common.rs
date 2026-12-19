@@ -1,5 +1,6 @@
 //! MiniMax Code 的协议、Vault 凭证和 SQLite 元数据。所有时间戳（签名除外）为 Unix 秒。
 
+use std::path::Path;
 use std::sync::Mutex;
 
 use chrono::{Local, Utc};
@@ -11,6 +12,7 @@ use crate::{state::AppState, store, vault};
 
 pub(super) const ACCOUNTS: &str = "minimax_accounts";
 const MODELS: &str = "minimax_models";
+pub const POOL_CONFIG_KEY: &str = "minimax_pool_config";
 const NS: &str = "minimax";
 pub const CLIENT_ID: &str = "mcode-public";
 pub const SCOPE: &str = "agent.default";
@@ -738,7 +740,7 @@ pub fn credits(state: &AppState, row: &MiniMaxAccountView) -> MiniMaxCreditSnaps
     snap
 }
 
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default)]
 pub struct MiniMaxModelInfo {
     pub id: String,
     pub name: String,
@@ -818,6 +820,167 @@ pub fn models(state: &AppState) -> Result<Vec<MiniMaxModelInfo>, String> {
         static_models()
     } else {
         stored
+    })
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct PoolSwitchRow {
+    #[serde(default)]
+    enabled: bool,
+}
+
+/// 网关读取 MiniMax 上游总开关（与 `minimax_pool_config_get/set` 同源）。
+pub fn pool_enabled(data_dir: &Path) -> bool {
+    store::db(data_dir)
+        .kv_get_raw_checked(POOL_CONFIG_KEY)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<PoolSwitchRow>(&raw).ok())
+        .map_or(false, |s| s.enabled)
+}
+
+pub fn set_pool_enabled(data_dir: &Path, enabled: bool) -> Result<(), String> {
+    store::db(data_dir).kv_set(POOL_CONFIG_KEY, &PoolSwitchRow { enabled })
+}
+
+/// 网关按目录读取账号列表（不依赖 AppState）。
+pub fn accounts_for_dir(data_dir: &Path) -> Vec<MiniMaxAccountView> {
+    store::db(data_dir)
+        .kv_get_raw_checked(ACCOUNTS)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+/// 网关按目录读取模型列表（空库回退官方静态三模型）。
+pub fn models_for_dir(data_dir: &Path) -> Vec<MiniMaxModelInfo> {
+    let stored: Vec<MiniMaxModelInfo> = store::db(data_dir)
+        .kv_get_raw_checked(MODELS)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    if stored.is_empty() {
+        static_models()
+    } else {
+        stored
+    }
+}
+
+/// 按精确 ID 或大小写不敏感匹配 MiniMax 目录条目，返回官方上游模型 ID。
+pub fn resolve_model(data_dir: &Path, model: &str) -> Option<MiniMaxModelInfo> {
+    let key = model.trim();
+    if key.is_empty() {
+        return None;
+    }
+    let list = models_for_dir(data_dir);
+    list.iter()
+        .find(|m| m.id.eq_ignore_ascii_case(key))
+        .cloned()
+        .or_else(|| {
+            let norm = key.to_ascii_lowercase().replace('_', "-");
+            list.into_iter()
+                .find(|m| m.id.to_ascii_lowercase().replace('_', "-") == norm)
+        })
+}
+
+/// 网关请求期从 Vault 解析出的 MiniMax 凭证快照（零落盘、不入日志）。
+#[derive(Clone)]
+pub struct MiniMaxCreds {
+    pub name: String,
+    pub access_token: String,
+    pub has_refresh_token: bool,
+    pub mavis_host: String,
+}
+
+fn load_tokens_for_dir(data_dir: &Path, id: &str) -> Result<Tokens, String> {
+    let value = vault::ns_get_checked(data_dir, NS, id)?.ok_or("MiniMax 凭证缺失，请重新登录")?;
+    Tokens::parse(&value, "")
+}
+
+/// 网关按账号 ID 解析凭证与 Mavis 聊天主机。
+pub fn load_creds_for_dir(data_dir: &Path, id: &str) -> Result<MiniMaxCreds, String> {
+    let _pool = crate::state::minimax_pool_lock_global();
+    let rows = accounts_for_dir(data_dir);
+    let row = rows
+        .into_iter()
+        .find(|a| a.id == id)
+        .ok_or_else(|| "MiniMax 账号不存在".to_string())?;
+    let zone = region(Some(&row.region))?;
+    let tokens = load_tokens_for_dir(data_dir, id)?;
+    Ok(MiniMaxCreds {
+        name: row.name,
+        access_token: tokens.access,
+        has_refresh_token: !tokens.refresh.is_empty(),
+        mavis_host: hosts(zone).mavis.to_string(),
+    })
+}
+
+/// 网关收到上游 401 时复用同一刷新互斥锁轮转 OAuth 票据并回写 Vault 与元数据。
+pub fn refresh_for_dir(
+    data_dir: &Path,
+    id: &str,
+    rejected_access: &str,
+) -> Result<MiniMaxCreds, String> {
+    let _refresh = REFRESH.lock().unwrap_or_else(|e| e.into_inner());
+    let (account, old) = {
+        let _pool = crate::state::minimax_pool_lock_global();
+        let rows = accounts_for_dir(data_dir);
+        let row = rows
+            .into_iter()
+            .find(|a| a.id == id)
+            .ok_or_else(|| "MiniMax 账号不存在".to_string())?;
+        region(Some(&row.region))?;
+        let tokens = load_tokens_for_dir(data_dir, id)?;
+        (row, tokens)
+    };
+    if !rejected_access.is_empty() && rejected_access != old.access {
+        let zone = region(Some(&account.region))?;
+        return Ok(MiniMaxCreds {
+            name: account.name,
+            access_token: old.access,
+            has_refresh_token: !old.refresh.is_empty(),
+            mavis_host: hosts(zone).mavis.to_string(),
+        });
+    }
+    if old.refresh.is_empty() {
+        return Err("缺少 MiniMax refresh_token，请重新登录".into());
+    }
+    let (status, data) = oauth_form(
+        &account.region,
+        "/oauth2/token",
+        &[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", &old.refresh),
+            ("client_id", CLIENT_ID),
+            ("scope", SCOPE),
+            ("audience", AUDIENCE),
+        ],
+    )?;
+    if !matches!(status, 200..=299) || data["error"].is_string() {
+        return Err(format!("MiniMax 续期失败 (HTTP {status})，请检查登录状态"));
+    }
+    let tokens = Tokens::parse(&data, &old.refresh)?;
+    let zone = {
+        let _pool = crate::state::minimax_pool_lock_global();
+        let mut rows = accounts_for_dir(data_dir);
+        let row = find(&mut rows, id)?;
+        same_region(row, &account)?;
+        let value = json!({"access_token": tokens.access, "refresh_token": tokens.refresh});
+        vault::ns_set(data_dir, NS, &row.id, &value)?;
+        row.has_refresh_token = !tokens.refresh.is_empty();
+        row.issued_at = tokens.issued;
+        row.expires_at = tokens.expires;
+        let zone = region(Some(&row.region))?;
+        store::db(data_dir).kv_set(ACCOUNTS, &rows)?;
+        zone
+    };
+    Ok(MiniMaxCreds {
+        name: account.name,
+        access_token: tokens.access,
+        has_refresh_token: !tokens.refresh.is_empty(),
+        mavis_host: hosts(zone).mavis.to_string(),
     })
 }
 

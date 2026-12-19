@@ -257,6 +257,7 @@ pub enum UsageBucket {
     Qoder,
     BuddyAi,
     CodeArts,
+    MiniMax,
 }
 
 /// 用量数据根结构：日期 → 单日统计。
@@ -278,6 +279,9 @@ pub struct UsageFile {
     /// CodeArts 上游请求（codearts 独立池分账）
     #[serde(default)]
     pub codearts_days: HashMap<String, DayStats>,
+    /// MiniMax Code 上游请求（minimax 独立池分账）
+    #[serde(default)]
+    pub minimax_days: HashMap<String, DayStats>,
 }
 
 impl UsageFile {
@@ -289,6 +293,7 @@ impl UsageFile {
             UsageBucket::Qoder => &mut self.qoder_days,
             UsageBucket::BuddyAi => &mut self.buddy_ai_days,
             UsageBucket::CodeArts => &mut self.codearts_days,
+            UsageBucket::MiniMax => &mut self.minimax_days,
         }
     }
 
@@ -301,6 +306,7 @@ impl UsageFile {
             UsageBucket::Qoder => &self.qoder_days,
             UsageBucket::BuddyAi => &self.buddy_ai_days,
             UsageBucket::CodeArts => &self.codearts_days,
+            UsageBucket::MiniMax => &self.minimax_days,
         };
         b.get(day)
     }
@@ -445,7 +451,7 @@ impl UsageFile {
     pub fn trim(&mut self, keep_days: i64) {
         let cutoff = chrono::Local::now().date_naive() - chrono::Duration::days(keep_days);
         let cutoff_str = cutoff.format("%Y-%m-%d").to_string();
-        for bucket in [&mut self.days, &mut self.wb_days, &mut self.custom_days, &mut self.qoder_days, &mut self.buddy_ai_days, &mut self.codearts_days] {
+        for bucket in [&mut self.days, &mut self.wb_days, &mut self.custom_days, &mut self.qoder_days, &mut self.buddy_ai_days, &mut self.codearts_days, &mut self.minimax_days] {
             bucket.retain(|d, _| d.as_str() >= cutoff_str.as_str());
         }
     }
@@ -462,6 +468,7 @@ impl UsageFile {
             UsageBucket::Qoder => &self.qoder_days,
             UsageBucket::BuddyAi => &self.buddy_ai_days,
             UsageBucket::CodeArts => &self.codearts_days,
+            UsageBucket::MiniMax => &self.minimax_days,
         };
         // 窗口含今日：days=7 → 今日与此前 6 个日历天（字符串比较口径对齐 trim）
         let cutoff = (chrono::Local::now().date_naive()
@@ -561,6 +568,7 @@ pub fn save_day(data_dir: &Path, bucket: UsageBucket, day: &str, stats: &DayStat
         UsageBucket::Qoder => "qoder",
         UsageBucket::BuddyAi => "buddy-ai",
         UsageBucket::CodeArts => "codearts",
+        UsageBucket::MiniMax => "minimax",
     };
     crate::store::docs::api_usage_upsert_day(&crate::store::db(data_dir), b, day, &text).is_ok()
 }

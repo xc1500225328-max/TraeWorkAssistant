@@ -614,6 +614,7 @@ fn import_api_usage(store: &Store, path: &Path) -> ImportStatus {
                     (&f.qoder_days, &mut cur.qoder_days),
                     (&f.buddy_ai_days, &mut cur.buddy_ai_days),
                     (&f.codearts_days, &mut cur.codearts_days),
+                    (&f.minimax_days, &mut cur.minimax_days),
                 ] {
                     for (day, stats) in src {
                         dst.entry(day.clone()).or_insert_with(|| stats.clone());

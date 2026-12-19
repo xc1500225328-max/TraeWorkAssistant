@@ -228,12 +228,17 @@ pub struct AppState {
 /// 配置文件名列表（路由到 conf/ 目录）
 const CONF_FILES: &[&str] = &["app_settings.json"];
 
+/// MiniMax 进程内共享池锁（AppState 与网关路径共用同一把锁）。
+pub fn minimax_pool_lock_global() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl AppState {
     /// MiniMax 在进程内共享独立池锁，覆盖手工构造的状态和后台克隆。
     /// 持锁期间仅访问本地元数据和 Vault，网络请求在临界区外执行。
     pub fn minimax_pool_lock(&self) -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: Mutex<()> = Mutex::new(());
-        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+        minimax_pool_lock_global()
     }
 
     pub fn new() -> Result<Self, String> {

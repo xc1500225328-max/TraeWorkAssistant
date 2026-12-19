@@ -192,13 +192,17 @@ pub async fn do_start(
     let qoder_pool = ApiPool::new();
     let buddy_ai_pool = ApiPool::new();
     let codearts_pool = ApiPool::new();
-    // 冷却/禁用标记落 app.log（F-80）：四池注入 (data_dir, 池标签)，
+    let minimax_pool = ApiPool::new();
+    // 冷却/禁用标记落 app.log（F-80）：各池注入 (data_dir, 池标签)，
     // note_error 打冷却/禁用时同步写 `account cooldown: pool=…` 便于排查跨池回退链路
     pool.set_log_ctx(&state.data_dir, "trae");
     wb_pool.set_log_ctx(&state.data_dir, "buddy");
     qoder_pool.set_log_ctx(&state.data_dir, "qoder");
     buddy_ai_pool.set_log_ctx(&state.data_dir, "buddy-ai");
     codearts_pool.set_log_ctx(&state.data_dir, "codearts");
+    minimax_pool.set_log_ctx(&state.data_dir, "minimax");
+    minimax_pool.sync_from_minimax(&crate::tasks::minimax_common::accounts_for_dir(&state.data_dir));
+    let minimax_enabled_init = crate::tasks::minimax_common::pool_enabled(&state.data_dir);
     // 账号保留剩余积分（issue #91 per-pool 化）：各池显式值优先（0 = 关闭本池
     // 过滤），未单独设置（None）的池跟随全局 dispatch_policy.reserve_credits——
     // 存量 api_pool.json 缺键自动 None，升级后行为不变（默认取原全局配置迁移）。
@@ -541,6 +545,20 @@ pub async fn do_start(
             pool_file.codearts_pool_sticky_ttl_secs,
         ),
         codearts_sanitize: std::sync::atomic::AtomicBool::new(true),
+        minimax_pool,
+        minimax_enabled: std::sync::atomic::AtomicBool::new(minimax_enabled_init),
+        minimax_identity: Some({
+            let data_dir = state.data_dir.clone();
+            std::sync::Arc::new(move |acct_id: &str| {
+                crate::tasks::minimax_common::load_creds_for_dir(&data_dir, acct_id)
+            })
+        }),
+        minimax_refresh: Some({
+            let data_dir = state.data_dir.clone();
+            std::sync::Arc::new(move |acct_id: &str, rejected: &str| {
+                crate::tasks::minimax_common::refresh_for_dir(&data_dir, acct_id, rejected)
+            })
+        }),
     });
 
     // per-pool 三参数热应用（F-76②/F-77 拆分版）：账号并发上限 / 池粘性 TTL /
@@ -1879,11 +1897,34 @@ pub fn reload_pools_if_running(
             return;
         }
     };
+    shared
+        .minimax_pool
+        .sync_from_minimax(&crate::tasks::minimax_common::accounts_for_dir(&state.data_dir));
+    shared.minimax_enabled.store(
+        crate::tasks::minimax_common::pool_enabled(&state.data_dir),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     fs_utils::app_log(
         &state.data_dir,
         &format!(
             "API服务池热重载(凭据/成员变更联动): trae_pool={trae} wb_whitelist={wb_uids} wb_accounts={wb_total} qoder_pool={qoder} codearts_pool={codearts}"
         ),
+    );
+}
+
+/// 网关运行中热同步 MiniMax Code 账号池与总开关（服务未运行时为 no-op）。
+pub fn sync_minimax_pool_if_running(
+    state: &AppState,
+    runtime: &Mutex<Option<ApiServerRuntime>>,
+) {
+    let shared = safe_lock(runtime).as_ref().map(|rt| rt.shared.clone());
+    let Some(shared) = shared else { return };
+    shared
+        .minimax_pool
+        .sync_from_minimax(&crate::tasks::minimax_common::accounts_for_dir(&state.data_dir));
+    shared.minimax_enabled.store(
+        crate::tasks::minimax_common::pool_enabled(&state.data_dir),
+        std::sync::atomic::Ordering::Relaxed,
     );
 }
 
@@ -3321,6 +3362,8 @@ pub fn api_unified_models(
         qoder_flash_free,
         codearts_enabled,
         codearts_ok,
+        minimax_enabled,
+        minimax_ok,
     ) = {
         let guard = safe_lock(&runtime);
         match guard.as_ref() {
@@ -3342,6 +3385,8 @@ pub fn api_unified_models(
                         .load(std::sync::atomic::Ordering::Relaxed),
                     s.codearts_enabled.load(std::sync::atomic::Ordering::Relaxed),
                     s.codearts_pool.has_selectable(),
+                    s.minimax_enabled.load(std::sync::atomic::Ordering::Relaxed),
+                    s.minimax_pool.has_selectable(),
                 )
             }
             None => {
@@ -3349,6 +3394,7 @@ pub fn api_unified_models(
                 // runtime 锁」路径（apply_pool_snapshot / push_credits）成环
                 drop(guard);
                 let pf: ApiPoolFile = crate::store::db(&state.data_dir).kv_get("api_pool");
+                let mm_en = crate::tasks::minimax_common::pool_enabled(&state.data_dir);
                 (
                     pf.wb_enabled,
                     pf.qoder_enabled,
@@ -3360,12 +3406,14 @@ pub fn api_unified_models(
                     pf.qoder_flash_free_rate,
                     pf.codearts_enabled,
                     true,
+                    mm_en,
+                    true,
                 )
             }
         }
     };
     let data_dir = state.data_dir.clone();
-    let mut list = crate::api_server::unified_catalog::unified_models_ex(
+    let mut list = crate::api_server::unified_catalog::unified_models_all(
         &data_dir,
         wb_enabled,
         trae_ok,
@@ -3374,6 +3422,9 @@ pub fn api_unified_models(
         Some((buddy_ai_enabled, buddy_ai_ok)),
         qoder_flash_free,
         Some((codearts_enabled, codearts_ok)),
+        crate::api_server::unified_catalog::ExtraPoolFlags {
+            minimax: Some((minimax_enabled, minimax_ok)),
+        },
     );
     if available_only.unwrap_or(false) {
         // issue #145：可用口径须含 L1 静态禁用——disabled 源不承接请求，不能计为可用

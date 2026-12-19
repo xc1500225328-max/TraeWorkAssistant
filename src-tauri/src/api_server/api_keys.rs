@@ -252,6 +252,7 @@ pub fn parse_bind_pool(s: &str) -> Option<&'static str> {
         "buddy-ai" => Some("buddy-ai"),
         "qoder" => Some("qoder"),
         "codearts" => Some("codearts"),
+        "minimax" => Some("minimax"),
         "custom" => Some("custom"),
         _ => None,
     }

@@ -1782,6 +1782,7 @@ fn bucket_name(b: UsageBucket) -> &'static str {
         UsageBucket::Qoder => "qoder",
         UsageBucket::BuddyAi => "buddy-ai",
         UsageBucket::CodeArts => "codearts",
+        UsageBucket::MiniMax => "minimax",
     }
 }
 
@@ -1793,6 +1794,7 @@ fn bucket_of(name: &str) -> Option<UsageBucket> {
         "qoder" => Some(UsageBucket::Qoder),
         "buddy-ai" => Some(UsageBucket::BuddyAi),
         "codearts" => Some(UsageBucket::CodeArts),
+        "minimax" => Some(UsageBucket::MiniMax),
         _ => None,
     }
 }
@@ -1805,6 +1807,7 @@ fn bucket_map_mut<'a>(f: &'a mut UsageFile, b: UsageBucket) -> &'a mut std::coll
         UsageBucket::Qoder => &mut f.qoder_days,
         UsageBucket::BuddyAi => &mut f.buddy_ai_days,
         UsageBucket::CodeArts => &mut f.codearts_days,
+        UsageBucket::MiniMax => &mut f.minimax_days,
     }
 }
 
@@ -1843,6 +1846,7 @@ pub fn api_usage_save(s: &Store, f: &UsageFile) -> Result<(), String> {
         //（load 侧 bucket_map_mut 五桶齐全，save 侧必须对称）
         (UsageBucket::BuddyAi, &f.buddy_ai_days),
         (UsageBucket::CodeArts, &f.codearts_days),
+        (UsageBucket::MiniMax, &f.minimax_days),
     ]
     .into_iter()
     .flat_map(|(b, map)| {

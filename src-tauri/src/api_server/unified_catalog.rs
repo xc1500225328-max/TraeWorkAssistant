@@ -270,6 +270,12 @@ pub fn unified_models_whitelisted(
 /// Intl 专属模型入对外目录，白名单可管理；传 None = 既有调用方/测试零变化）；
 /// `qoder_flash_free`：Qwen3.8-Flash 免费活动覆盖开关（issue #111，与取号/
 /// 排序同口径，旧签名包装传 false 测试零变化）
+/// 扩展池健康旗标（用于统一模型目录聚合 MiniMax / Raccoon 等一等池）。
+#[derive(Clone, Copy, Default)]
+pub struct ExtraPoolFlags {
+    pub minimax: Option<(bool, bool)>,
+}
+
 pub fn unified_models_whitelisted_ex(
     data_dir: &Path,
     wb_enabled: bool,
@@ -280,8 +286,7 @@ pub fn unified_models_whitelisted_ex(
     qoder_flash_free: bool,
     codearts: Option<(bool, bool)>,
 ) -> Vec<UnifiedModel> {
-    let wl = load_whitelist(data_dir);
-    unified_models_ex(
+    unified_models_whitelisted_all(
         data_dir,
         wb_enabled,
         trae_ok,
@@ -290,10 +295,37 @@ pub fn unified_models_whitelisted_ex(
         buddy_ai,
         qoder_flash_free,
         codearts,
+        ExtraPoolFlags::default(),
     )
-        .into_iter()
-        .filter(|m| whitelist_allows(&wl, &m.id))
-        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn unified_models_whitelisted_all(
+    data_dir: &Path,
+    wb_enabled: bool,
+    trae_ok: bool,
+    buddy_ok: bool,
+    qoder: Option<(bool, bool)>,
+    buddy_ai: Option<(bool, bool)>,
+    qoder_flash_free: bool,
+    codearts: Option<(bool, bool)>,
+    extra: ExtraPoolFlags,
+) -> Vec<UnifiedModel> {
+    let wl = load_whitelist(data_dir);
+    unified_models_all(
+        data_dir,
+        wb_enabled,
+        trae_ok,
+        buddy_ok,
+        qoder,
+        buddy_ai,
+        qoder_flash_free,
+        codearts,
+        extra,
+    )
+    .into_iter()
+    .filter(|m| whitelist_allows(&wl, &m.id))
+    .collect()
 }
 
 // ==================== 统一目录聚合（§3.1/§3.3） ====================
@@ -437,6 +469,7 @@ pub fn unified_models(
 /// `buddy_ai = Some((开关, 池健康))` 时合并 buddy-ai 国际静态目录（审查修复：
 /// Intl 专属模型入统一目录，同 id 双区条目仅追加来源标记）；
 /// `qoder_flash_free`：Qwen3.8-Flash 免费活动覆盖（issue #111，旧签名包装传 false）
+#[allow(clippy::too_many_arguments)]
 pub fn unified_models_ex(
     data_dir: &Path,
     wb_enabled: bool,
@@ -447,26 +480,43 @@ pub fn unified_models_ex(
     qoder_flash_free: bool,
     codearts: Option<(bool, bool)>,
 ) -> Vec<UnifiedModel> {
+    unified_models_all(
+        data_dir,
+        wb_enabled,
+        trae_ok,
+        buddy_ok,
+        qoder,
+        buddy_ai,
+        qoder_flash_free,
+        codearts,
+        ExtraPoolFlags::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn unified_models_all(
+    data_dir: &Path,
+    wb_enabled: bool,
+    trae_ok: bool,
+    buddy_ok: bool,
+    qoder: Option<(bool, bool)>,
+    buddy_ai: Option<(bool, bool)>,
+    qoder_flash_free: bool,
+    codearts: Option<(bool, bool)>,
+    extra: ExtraPoolFlags,
+) -> Vec<UnifiedModel> {
     let l1 = load_meta(data_dir);
-    // 注（issue #38-4 排查决策）：Trae 侧快照（kv api_models）无条件参与聚合，
-    // trae_ok=false 仅置 enabled 徽章、不过滤条目——Trae 池健康是瞬时状态，
-    // 过滤会导致 /v1/models 随账号冷却抖动；池不可用的信号由 sources[].enabled
-    // 传递（与 buddy-only 过滤依赖稳定的 wb_enabled 设置开关不同构）
     let trae_list = models_sync::load_models(data_dir);
     let wb_list = wb_catalog::load(data_dir);
 
     let enabled_of = |pool: TargetPool| match pool {
         TargetPool::Trae => trae_ok,
         TargetPool::Buddy => wb_enabled && buddy_ok,
-        // buddy-ai（阶段 2 审查修复）：旗标由调用方传入（HTTP 端点/管理端），
-        // 徽章 = 开关 && 池健康（qoder 同款口径）；未提供旗标（旧包装/测试）不参与聚合
         TargetPool::BuddyAi => buddy_ai.map_or(false, |(e, ok)| e && ok),
-        // 自定义模型可用性 = 条目 enabled（find_enabled 只回 enabled 条目）
         TargetPool::Custom => true,
-        // Qoder：开关 && 池健康（调用方未提供旗标时该源不参与聚合）
         TargetPool::Qoder => qoder.map_or(false, |(e, ok)| e && ok),
-        // CodeArts：开关 && 池健康（同 Qoder 口径，未提供旗标时不参与聚合）
         TargetPool::CodeArts => codearts.map_or(false, |(e, ok)| e && ok),
+        TargetPool::MiniMax => extra.minimax.map_or(false, |(e, ok)| e && ok),
     };
 
     let mut order: Vec<String> = Vec::new();
@@ -972,6 +1022,59 @@ pub fn unified_models_ex(
                                 pool: "codearts",
                                 rate: crate_rate,
                                 enabled: enabled_of(TargetPool::CodeArts),
+                                disabled: false,
+                            }],
+                            manual: false,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    // 源7：MiniMax Code（对外标识 minimax）
+    if extra.minimax.is_some() {
+        for m in crate::tasks::minimax_common::models_for_dir(data_dir) {
+            let canonical = canonical_id(&m.id);
+            if canonical.is_empty() {
+                continue;
+            }
+            let mctx = m.max_input_tokens.filter(|v| *v > 0);
+            let mmt = m.max_output_tokens.filter(|v| *v > 0);
+            let mimg = m.supports_images;
+            let display = if m.name.trim().is_empty() {
+                m.id.clone()
+            } else {
+                m.name.clone()
+            };
+            match acc.get_mut(&canonical) {
+                Some(u) => {
+                    u.sources.push(UnifiedSource {
+                        pool: "minimax",
+                        rate: None,
+                        enabled: enabled_of(TargetPool::MiniMax),
+                        disabled: false,
+                    });
+                }
+                None => {
+                    order.push(canonical.clone());
+                    acc.insert(
+                        canonical,
+                        UnifiedModel {
+                            id: m.id.clone(),
+                            display,
+                            vendor: "MiniMax".to_string(),
+                            region: None,
+                            rate: None,
+                            efforts: Vec::new(),
+                            max_mode: false,
+                            context_length: mctx,
+                            max_tokens: mmt,
+                            supports_image: mimg,
+                            sources: vec![UnifiedSource {
+                                pool: "minimax",
+                                rate: None,
+                                enabled: enabled_of(TargetPool::MiniMax),
                                 disabled: false,
                             }],
                             manual: false,

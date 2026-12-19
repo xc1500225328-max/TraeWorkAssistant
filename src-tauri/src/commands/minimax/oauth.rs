@@ -11,6 +11,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tauri::State;
 
+use crate::commands::api_server::{sync_minimax_pool_if_running, ApiServerRuntime};
 use crate::state::AppState;
 use crate::tasks::minimax_common::{self as mm, text, MiniMaxAccountView};
 
@@ -235,10 +236,11 @@ fn exchange(st: &AppState, p: &mut Pending) -> MiniMaxOAuthPollResult {
 #[tauri::command]
 pub async fn minimax_oauth_poll(
     app_state: State<'_, AppState>,
+    runtime: State<'_, Mutex<Option<ApiServerRuntime>>>,
     state: String,
 ) -> Result<MiniMaxOAuthPollResult, String> {
     let st = app_state.inner().clone();
-    super::blocking(move || {
+    let outcome = super::blocking(move || {
         let mut pending = {
             let mut map = SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
             map.retain(|_, item| item.deadline > Instant::now());
@@ -261,7 +263,11 @@ pub async fn minimax_oauth_poll(
         }
         Ok(outcome)
     })
-    .await
+    .await?;
+    if outcome.account.is_some() {
+        sync_minimax_pool_if_running(&app_state, &runtime);
+    }
+    Ok(outcome)
 }
 
 #[cfg(test)]
