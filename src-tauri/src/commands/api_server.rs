@@ -2613,6 +2613,18 @@ pub fn pool_set(
             pool_file.codearts_reserve_credits,
             reserve_global,
         ));
+        apply_raccoon_pool_settings(
+            &state.data_dir,
+            &rt.shared.raccoon_pool,
+            &pool_file.strategy,
+            reserve_global,
+        );
+        apply_minimax_pool_settings(
+            &state.data_dir,
+            &rt.shared.minimax_pool,
+            &pool_file.strategy,
+            reserve_global,
+        );
     }
     // 成员/分组热应用：此前仅策略/参数热生效，成员变更要求重启服务；
     // 现统一走凭据/成员变更联动热重载，保存账号池后立即生效
@@ -3681,6 +3693,22 @@ pub fn dispatch_policy_set(
             if pool_cfg.codearts_reserve_credits.is_none() {
                 rt.shared
                     .codearts_pool
+                    .set_reserve_credits(policy.reserve_credits);
+            }
+            if crate::tasks::raccoon_common::load_pool_settings(&state.data_dir)
+                .reserve_credits
+                .is_none()
+            {
+                rt.shared
+                    .raccoon_pool
+                    .set_reserve_credits(policy.reserve_credits);
+            }
+            if crate::tasks::minimax_common::load_pool_settings(&state.data_dir)
+                .reserve_credits
+                .is_none()
+            {
+                rt.shared
+                    .minimax_pool
                     .set_reserve_credits(policy.reserve_credits);
             }
         }
