@@ -323,6 +323,161 @@ fn responses_object(id: &str, model: &str, status: &str, output: Vec<Value>, usa
     obj
 }
 
+/// Buddy 和 Trae 共用同一套 Responses 事件与工具分片缓冲。上游解析器决定何时
+/// 提交首帧和终态，避免换号时重复创建响应，或把传输掐断投影为成功。
+pub(super) struct ResponsesStream<'a> {
+    tx: &'a Sender,
+    id: &'a str,
+    model: &'a str,
+    created: bool,
+    text: String,
+    tools: BTreeMap<i64, (String, String, String)>,
+}
+
+impl<'a> ResponsesStream<'a> {
+    pub(super) fn new(tx: &'a Sender, id: &'a str, model: &'a str) -> Self {
+        Self { tx, id, model, created: false, text: String::new(), tools: BTreeMap::new() }
+    }
+
+    pub(super) fn start(&mut self) {
+        if self.created {
+            return;
+        }
+        self.created = true;
+        resp_send(self.tx, "response.created", json!({
+            "type": "response.created",
+            "response": responses_object(self.id, self.model, "in_progress", vec![], None),
+            "sequence_number": 0,
+        }));
+    }
+
+    pub(super) fn push_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let id = format!("{}_msg_0", self.id);
+        if self.text.is_empty() {
+            resp_send(self.tx, "response.output_item.added", json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {
+                    "id": id, "type": "message", "status": "in_progress",
+                    "role": "assistant", "content": [],
+                },
+            }));
+        }
+        self.text.push_str(text);
+        resp_send(self.tx, "response.output_text.delta", json!({
+            "type": "response.output_text.delta", "item_id": id,
+            "output_index": 0, "content_index": 0, "delta": text,
+        }));
+    }
+
+    pub(super) fn push_tool(&mut self, tc: &Value, tool_alias: Option<&ToolAliasReverse>) {
+        let idx = tc.get("index").and_then(Value::as_i64).unwrap_or(self.tools.len() as i64);
+        let (id, name, args) = self.tools.entry(idx).or_default();
+        if let Some(s) = tc.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            *id = s.to_owned();
+        }
+        if let Some(s) = tc.pointer("/function/name").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            *name = s.to_owned();
+            // #150 先逆向回改，收尾时才能按 #93 请求侧登记的编码名还原 namespace。
+            rename_tool_back(tool_alias, name);
+        }
+        match tc.pointer("/function/arguments") {
+            Some(Value::String(s)) => args.push_str(s),
+            Some(v) if !v.is_null() => args.push_str(&v.to_string()),
+            _ => {}
+        }
+    }
+
+    pub(super) fn fail(&self, code: &str, msg: &str) {
+        let mut resp = responses_object(self.id, self.model, "failed", vec![], None);
+        resp["error"] = json!({"code": code, "message": msg});
+        resp_send(self.tx, "response.failed", json!({
+            "type": "response.failed", "response": resp,
+        }));
+    }
+
+    pub(super) fn complete(&mut self, usage: Option<&Value>, encoded: &HashSet<String>) {
+        self.start();
+        let (tx, chat_id, model) = (self.tx, self.id, self.model);
+        let mut output: Vec<Value> = Vec::new();
+        if !self.text.is_empty() {
+            output.push(json!({
+                "id": format!("{}_msg_0", chat_id),
+                "type": "message",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": self.text, "annotations": []}],
+            }));
+            resp_send(tx, "response.output_item.done", json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": output[0],
+            }));
+        }
+        // 工具调用缓冲统一在文本项之后完整输出
+        for (i, (_k, (tid, name, args))) in self.tools.iter().enumerate() {
+            let idx = output.len() as i64;
+            let item_id = if tid.is_empty() {
+                format!("{}_fc_{}", chat_id, i)
+            } else {
+                tid.clone()
+            };
+            let mut item = json!({
+                "id": item_id,
+                "type": "function_call",
+                "status": "completed",
+                "call_id": if tid.is_empty() { format!("call_{}_{}", chat_id, i) } else { tid.clone() },
+                "arguments": args,
+            });
+            // 编码名还原为 Codex 只接受的 {name, namespace} 双字段；
+            // 仅对请求侧登记的编码名拆分（审查 F4，issue #93）——
+            // 客户端原生扁平工具名可能天然含 `__`，未登记者保持单 name
+            if encoded.contains(name.as_str()) {
+                match crate::api_server::wb_responses::split_namespaced(name) {
+                    Some((ns, inner)) => {
+                        item["name"] = json!(inner);
+                        item["namespace"] = json!(ns);
+                    }
+                    None => {
+                        item["name"] = json!(name);
+                    }
+                }
+            } else {
+                item["name"] = json!(name);
+            }
+            let mut added = item.clone();
+            added["status"] = json!("in_progress");
+            added["arguments"] = json!("");
+            resp_send(tx, "response.output_item.added", json!({
+                "type": "response.output_item.added",
+                "output_index": idx,
+                "item": added,
+            }));
+            if !args.is_empty() {
+                resp_send(tx, "response.function_call_arguments.delta", json!({
+                    "type": "response.function_call_arguments.delta",
+                    "item_id": item["id"],
+                    "output_index": idx,
+                    "delta": args,
+                }));
+            }
+            resp_send(tx, "response.output_item.done", json!({
+                "type": "response.output_item.done",
+                "output_index": idx,
+                "item": item,
+            }));
+            output.push(item);
+        }
+        resp_send(tx, "response.completed", json!({
+            "type": "response.completed",
+            "response": responses_object(chat_id, model, "completed", output, usage),
+        }));
+    }
+}
+
 /// 流式转发：WB SSE → 客户端协议帧（扩展返回）
 ///
 /// 返回 (流内错误, 是否已发送过数据, 流内失败已就地下发, usage)：
@@ -394,28 +549,7 @@ pub fn stream_forward_ex(
     // 违反 OpenAI 流式惯例 role 仅出现在首个 delta）
     let mut openai_role_sent = false;
 
-    // Responses 输出状态（T4.1/F-40）
-    let mut resp_created = false;
-    let mut resp_msg_open = false;
-    let mut resp_text = String::new();
-    let mut resp_output_index: i64 = -1;
-
-    macro_rules! resp_ensure_created {
-        () => {
-            if !resp_created {
-                resp_created = true;
-                resp_send(
-                    tx,
-                    "response.created",
-                    json!({
-                        "type": "response.created",
-                        "response": responses_object(chat_id, model, "in_progress", vec![], None),
-                        "sequence_number": 0,
-                    }),
-                );
-            }
-        };
-    }
+    let mut responses = ResponsesStream::new(tx, chat_id, model);
 
     // 正常收尾序列（审查 P1-5）：上游 Done 与「EOF 断流但有内容」共用，
     // 按协议补齐终止帧，避免严格客户端因未闭合的 content_block / message 项挂起
@@ -494,81 +628,7 @@ pub fn stream_forward_ex(
                     ))));
                 }
                 crate::api_server::routes::Protocol::Responses => {
-                    // 未产出任何 chunk 也补 created，保证事件序列完整
-                    resp_ensure_created!();
-                    let mut output: Vec<Value> = Vec::new();
-                    if resp_msg_open {
-                        output.push(json!({
-                            "id": format!("{}_msg_0", chat_id),
-                            "type": "message",
-                            "status": "completed",
-                            "role": "assistant",
-                            "content": [{"type": "output_text", "text": resp_text, "annotations": []}],
-                        }));
-                        resp_send(tx, "response.output_item.done", json!({
-                            "type": "response.output_item.done",
-                            "output_index": 0,
-                            "item": output[0],
-                        }));
-                    }
-                    // 工具调用缓冲统一在文本项之后完整输出
-                    for (i, (_k, (tid, name, args))) in tool_buf.iter().enumerate() {
-                        let idx = output.len() as i64;
-                        let item_id = if tid.is_empty() {
-                            format!("{}_fc_{}", chat_id, i)
-                        } else {
-                            tid.clone()
-                        };
-                        let mut item = json!({
-                            "id": item_id,
-                            "type": "function_call",
-                            "status": "completed",
-                            "call_id": if tid.is_empty() { format!("call_{}_{}", chat_id, i) } else { tid.clone() },
-                            "arguments": args,
-                        });
-                        // 编码名还原为 Codex 只接受的 {name, namespace} 双字段；
-                        // 仅对请求侧登记的编码名拆分（审查 F4，issue #93）——
-                        // 客户端原生扁平工具名可能天然含 `__`，未登记者保持单 name
-                        if encoded.contains(name.as_str()) {
-                            match crate::api_server::wb_responses::split_namespaced(name) {
-                                Some((ns, inner)) => {
-                                    item["name"] = json!(inner);
-                                    item["namespace"] = json!(ns);
-                                }
-                                None => {
-                                    item["name"] = json!(name);
-                                }
-                            }
-                        } else {
-                            item["name"] = json!(name);
-                        }
-                        let mut added = item.clone();
-                        added["status"] = json!("in_progress");
-                        added["arguments"] = json!("");
-                        resp_send(tx, "response.output_item.added", json!({
-                            "type": "response.output_item.added",
-                            "output_index": idx,
-                            "item": added,
-                        }));
-                        if !args.is_empty() {
-                            resp_send(tx, "response.function_call_arguments.delta", json!({
-                                "type": "response.function_call_arguments.delta",
-                                "item_id": item["id"],
-                                "output_index": idx,
-                                "delta": args,
-                            }));
-                        }
-                        resp_send(tx, "response.output_item.done", json!({
-                            "type": "response.output_item.done",
-                            "output_index": idx,
-                            "item": item,
-                        }));
-                        output.push(item);
-                    }
-                    resp_send(tx, "response.completed", json!({
-                        "type": "response.completed",
-                        "response": responses_object(chat_id, model, "completed", output, usage.as_ref()),
-                    }));
+                    responses.complete(usage.as_ref(), encoded);
                 }
                 _ => {
                     let _ = tx.blocking_send(Ok(bytes::Bytes::from("data: [DONE]\n\n")));
@@ -615,14 +675,7 @@ pub fn stream_forward_ex(
                             send!(format!("event: error\ndata: {}\n\n", err));
                         }
                         crate::api_server::routes::Protocol::Responses => {
-                            // 流内错误 → response.failed（Responses 无 [DONE] 帧）
-                            resp_ensure_created!();
-                            let mut resp = responses_object(chat_id, model, "failed", vec![], None);
-                            resp["error"] = json!({"code": code.to_string(), "message": msg});
-                            resp_send(tx, "response.failed", json!({
-                                "type": "response.failed",
-                                "response": resp,
-                            }));
+                            responses.fail(&code.to_string(), &msg);
                         }
                         _ => {
                             let body = json!({"error":{"message":msg,"type":"api_error","code":code}});
@@ -880,72 +933,16 @@ pub fn stream_forward_ex(
                             // 换号会向已含 created 的流拼接第二份响应（与下方 P2-9
                             // 注释矛盾）。对齐 OpenAi 分支整帧跳过口径：仅载荷帧
                             // （正文/思考/工具调用/finish/usage 任一非空）触发
-                            let frame_has_payload = frame_has_usage
-                                || !finish.is_empty()
-                                || delta.get("content").and_then(|c| c.as_str()).map_or(false, |s| !s.is_empty())
-                                || delta.get("reasoning_content").and_then(|c| c.as_str()).map_or(false, |s| !s.is_empty())
-                                || delta.get("tool_calls").and_then(|t| t.as_array()).map_or(false, |a| !a.is_empty());
-                            if frame_has_payload {
-                                resp_ensure_created!();
-                                // created 帧已下发：后续流内错误必须就地 response.failed，
-                                // 不得再走「未发送数据」换号重试路径（否则客户端收到重复流）
+                            if frame_has_payload || frame_has_usage || !finish.is_empty() {
+                                responses.start();
                                 sent_any = true;
                             }
-                            // 文本增量 → message 输出项 + output_text.delta
-                            if let Some(t) = delta.get("content").and_then(|c| c.as_str()).filter(|s| !s.is_empty()) {
-                                if !resp_msg_open {
-                                    resp_msg_open = true;
-                                    resp_output_index += 1;
-                                    resp_send(tx, "response.output_item.added", json!({
-                                        "type": "response.output_item.added",
-                                        "output_index": resp_output_index,
-                                        "item": {
-                                            "id": format!("{}_msg_0", chat_id),
-                                            "type": "message",
-                                            "status": "in_progress",
-                                            "role": "assistant",
-                                            "content": [],
-                                        },
-                                    }));
-                                }
-                                resp_text.push_str(t);
-                                resp_send(tx, "response.output_text.delta", json!({
-                                    "type": "response.output_text.delta",
-                                    "item_id": format!("{}_msg_0", chat_id),
-                                    "output_index": resp_output_index,
-                                    "content_index": 0,
-                                    "delta": t,
-                                }));
+                            if let Some(text) = delta.get("content").and_then(Value::as_str) {
+                                responses.push_text(text);
                             }
-                            // 工具调用增量：按 index 缓冲，completed 时统一输出完整项
-                            if let Some(tcs) = delta.get("tool_calls").and_then(|t| t.as_array()) {
+                            if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
                                 for tc in tcs {
-                                    let idx = tc.get("index").and_then(|i| i.as_i64()).unwrap_or(tool_buf.len() as i64);
-                                    let e = tool_buf.entry(idx).or_default();
-                                    if let Some(i) = tc.get("id").and_then(|i| i.as_str()) {
-                                        if !i.is_empty() {
-                                            e.0 = i.to_string();
-                                        }
-                                    }
-                                    if let Some(n) = tc.get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str()) {
-                                        if !n.is_empty() {
-                                            // issue #158 P1-2：别名回改（缓冲即改，completed 发射自带原名）
-                                            let mut n = n.to_string();
-                                            rename_tool_back(tool_alias, &mut n);
-                                            e.1 = n;
-                                        }
-                                    }
-                                    if let Some(a) = tc.get("function").and_then(|f| f.get("arguments")) {
-                                        match a {
-                                            Value::String(s) => e.2.push_str(s),
-                                            v if !v.is_null() => {
-                                                if let Ok(s) = serde_json::to_string(v) {
-                                                    e.2.push_str(&s);
-                                                }
-                                            }
-                                            _ => {}
-                                        }
-                                    }
+                                    responses.push_tool(tc, tool_alias);
                                 }
                             }
                         }
@@ -1294,6 +1291,7 @@ pub(crate) fn cached_tokens_of(u: &Value) -> u64 {
         u.get("prompt_tokens_details")
             .and_then(|d| positive_of(d, &["cached_tokens"]))
     })
+    .or_else(|| u.get("input_tokens_details").and_then(|d| positive_of(d, &["cached_tokens"])))
     .or_else(|| {
         u.get("inputTokensDetails")
             .and_then(|d| d.as_array())

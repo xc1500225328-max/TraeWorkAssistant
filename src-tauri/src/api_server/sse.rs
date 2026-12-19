@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read};
 use std::time::Duration;
 
@@ -458,6 +459,72 @@ fn stream_convert_src(
     )
 }
 
+/// SOLO → Codex。仅真实载荷开启响应，首帧前失败交给换号/跨池移交。
+/// 竞速行源经迭代器桥接后读错误保存在共享槽，必须在提交终态前取出。
+pub(super) fn stream_convert_responses_src(
+    mut src: LineSrc,
+    tx: &tokio::sync::mpsc::Sender<Result<bytes::Bytes, std::io::Error>>,
+    chat_id: &str,
+    model: &str,
+    tool_alias: Option<&ToolAliasReverse>,
+    encoded: &HashSet<String>,
+    read_slot: &super::wb_upstream::ReadErrSlot,
+) -> (Option<(i64, String)>, bool, Option<Value>) {
+    let mut st = SseState::new();
+    let mut output = super::wb_sse::ResponsesStream::new(tx, chat_id, model);
+    let mut usage = None;
+    let mut sent = false;
+    let error = loop {
+        if tx.is_closed() {
+            // 零载荷断连沿用空完成判定，防止绑定并未完成的会话。
+            break None;
+        }
+        let line = match src.next_timeout(LINE_POLL) {
+            Err(()) => continue,
+            Ok(Some(line)) => line,
+            Ok(None) => {
+                let cut = src.take_read_error()
+                    .filter(|e| super::is_transport_cut_text(&e.to_string()))
+                    .map(|e| read_cut_error(&e));
+                break cut.or_else(|| super::transport_cut_from_slot(read_slot));
+            }
+        };
+        let Some(ev) = scan_line(&mut st, line.trim_end()) else { continue };
+        match ev.event.as_str() {
+            "output" | "thought" => {
+                let tools = match ev.tool_calls {
+                    Some(Value::Array(calls)) => calls,
+                    _ => Vec::new(),
+                };
+                if ev.response.is_empty() && ev.reasoning.is_empty() && tools.is_empty() {
+                    continue;
+                }
+                output.start();
+                sent = true;
+                output.push_text(&ev.response);
+                for call in tools {
+                    output.push_tool(&normalize_tool_delta(call), tool_alias);
+                }
+            }
+            "token_usage" => usage = ev.usage.as_ref().map(normalize_openai_usage),
+            "done" | "turn_completion" => break None,
+            "error" => break Some((ev.error_code.unwrap_or(0), ev.error_message)),
+            _ => {}
+        }
+    };
+    if let Some((code, msg)) = &error {
+        if sent {
+            output.fail(&code.to_string(), &stream_msg_or_fallback(msg, *code));
+        }
+    } else if !sent {
+        let empty = (super::EMPTY_COMPLETION_CODE, super::EMPTY_COMPLETION_MSG.into());
+        return (Some(empty), false, usage);
+    } else if !tx.is_closed() {
+        output.complete(usage.as_ref(), encoded);
+    }
+    (error, sent, usage)
+}
+
 /// 流式转换：SOLO SSE → OpenAI legacy text completion SSE（/v1/completions，T9）
 /// delta.content → choices[].text 块；reasoning_content 无对应字段，跳过
 pub fn stream_convert_text_lines(
@@ -879,6 +946,21 @@ pub fn aggregate<R: Read + Send>(
     }
 
     (Some(resp), None)
+}
+
+/// 复用 SOLO 工具分片合并及 #150 别名回改，再按请求侧 #93 编码名集合投影。
+pub(super) fn aggregate_responses<R: Read + Send>(
+    reader: R,
+    chat_id: &str,
+    model: &str,
+    tool_alias: Option<&ToolAliasReverse>,
+    encoded: &HashSet<String>,
+) -> (Option<Value>, Option<(i64, String)>) {
+    let (completion, error) = aggregate(reader, chat_id, tool_alias);
+    let response = completion.map(|v| {
+        super::wb_responses::completion_to_responses(&v, chat_id, model, encoded)
+    });
+    (response, error)
 }
 
 /// 非流式聚合：SOLO SSE → OpenAI legacy text completion（/v1/completions，T9）
@@ -2173,6 +2255,148 @@ mod tests {
             } else {
                 Err(std::io::Error::new(std::io::ErrorKind::Other, self.err))
             }
+        }
+    }
+
+    #[test]
+    fn responses_stream_restores_tools_and_emits_codex_events() {
+        let (aliases, encoded) = responses_tool_names();
+        let lines = InterruptibleLines::from_reader(SOLO_RESPONSES.as_bytes()).unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(32);
+        let (error, sent, usage) = stream_convert_responses_src(
+            lines, &tx, "resp_test", "m", Some(&aliases), &encoded,
+            &super::super::wb_upstream::new_read_err_slot(),
+        );
+        drop(tx);
+        assert!(sent && error.is_none());
+        assert_eq!(usage.unwrap()["prompt_tokens"], 12);
+        let events: Vec<Value> = collect_events(rx).into_iter().map(|frame| {
+            assert!(!frame.contains("[DONE]"));
+            let (event, data) = frame.split_once("\ndata: ").unwrap();
+            let v: Value = serde_json::from_str(data).unwrap();
+            assert_eq!(event.strip_prefix("event: ").unwrap(), v["type"].as_str().unwrap());
+            v
+        }).collect();
+        assert_eq!(
+            events.iter().map(|v| v["type"].as_str().unwrap()).collect::<Vec<_>>(),
+            [
+                "response.created", "response.output_item.added",
+                "response.output_text.delta", "response.output_text.delta",
+                "response.output_item.done",
+                "response.output_item.added", "response.function_call_arguments.delta",
+                "response.output_item.done",
+                "response.output_item.added", "response.function_call_arguments.delta",
+                "response.output_item.done", "response.completed",
+            ],
+        );
+        assert_eq!(events[5]["item"]["namespace"], "mcp__fs");
+        assert_eq!(events[5]["item"]["name"], "read");
+        assert_eq!(events[6]["delta"], r#"{"x":1}"#);
+        assert_eq!(events[6]["output_index"], 1);
+        assert_eq!(events[7]["item"], events[11]["response"]["output"][1]);
+        check_responses_output(&events[11]["response"]);
+    }
+
+    const SOLO_RESPONSES: &str = concat!(
+        "event: output\ndata: {\"response\":\"hel\"}\n\n",
+        "event: thought\ndata: {\"thought\":\"lo\"}\n\n",
+        "event: output\ndata: ",
+        r#"{"tool_calls":[{"index":0,"id":"c1","function_call":{"name":"alias","arguments":"{\"x\":"}}]}"#,
+        "\n\nevent: output\ndata: ",
+        r#"{"tool_calls":[{"index":0,"function_call":{"arguments":"1}"}},{"index":1,"id":"c2","function":{"name":"flat__tool","arguments":"{}"}}]}"#,
+        "\n\nevent: token_usage\ndata: ",
+        r#"{"input_tokens":12,"output_tokens":3,"cache_read_token":5}"#,
+        "\n\nevent: done\ndata: {\"finish_reason\":\"stop\"}\n\n",
+        "event: turn_completion\ndata: {}\n\n",
+    );
+
+    fn responses_tool_names() -> (ToolAliasReverse, HashSet<String>) {
+        let encoded = super::super::wb_responses::encoded_tool_names(&json!({
+            "tools": [
+                {"type":"namespace","name":"mcp__fs","tools":[{"type":"function","name":"read"}]},
+                {"type":"function","name":"flat__tool"},
+            ]
+        }));
+        (ToolAliasReverse::from([("alias".into(), "mcp__fs__read".into())]), encoded)
+    }
+
+    fn check_responses_output(response: &Value) {
+        assert_eq!(response["id"], "resp_test");
+        assert_eq!(response["object"], "response");
+        assert_eq!(response["model"], "m");
+        assert_eq!(response["status"], "completed");
+        assert_eq!(response["usage"]["total_tokens"], 15);
+        assert_eq!(response["usage"]["input_tokens_details"]["cached_tokens"], 5);
+        let output = response["output"].as_array().unwrap();
+        assert_eq!(output.len(), 3);
+        assert_eq!(output[0]["content"][0]["text"], "hello");
+        assert_eq!(output[1]["type"], "function_call");
+        assert_eq!(output[1]["call_id"], "c1");
+        assert_eq!(output[1]["namespace"], "mcp__fs");
+        assert_eq!(output[1]["name"], "read");
+        assert_eq!(output[1]["arguments"], r#"{"x":1}"#);
+        assert_eq!(output[2]["name"], "flat__tool");
+        assert!(output[2].get("namespace").is_none());
+    }
+
+    #[test]
+    fn responses_aggregate_restores_tools_and_usage() {
+        let (aliases, encoded) = responses_tool_names();
+        let (response, error) = aggregate_responses(
+            SOLO_RESPONSES.as_bytes(), "resp_test", "m", Some(&aliases), &encoded,
+        );
+        assert!(error.is_none());
+        let response = response.unwrap();
+        check_responses_output(&response);
+        assert_eq!(response["stop_reason"], "tool_use");
+        assert!(response.get("choices").is_none());
+    }
+
+    #[test]
+    fn responses_transport_cut_never_completes_partial_output() {
+        let reader = || CutAfterReader {
+            data: b"event: output\ndata: {\"response\":\"partial\"}\n\n".to_vec(),
+            pos: 0,
+            err: "http2 stream error RST_STREAM",
+        };
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        let (error, sent, _) = stream_convert_responses_src(
+            InterruptibleLines::from_reader(reader()).unwrap(), &tx, "resp_x", "m",
+            None, &HashSet::new(), &super::super::wb_upstream::new_read_err_slot(),
+        );
+        drop(tx);
+        assert!(sent);
+        assert_eq!(error.unwrap().0, super::super::TRANSPORT_CUT_CODE);
+        let frames = collect_events(rx).join("\n");
+        assert!(frames.contains("partial") && frames.contains("event: response.failed"));
+        assert!(!frames.contains("response.completed") && !frames.contains("[DONE]"));
+        let (response, error) = aggregate_responses(reader(), "resp_x", "m", None, &HashSet::new());
+        assert!(response.is_none());
+        assert_eq!(error.unwrap().0, super::super::TRANSPORT_CUT_CODE);
+    }
+
+    #[test]
+    fn responses_error_before_content_is_retryable_after_content_fails_once() {
+        for sent in [false, true] {
+            let output = if sent { "hello" } else { "" };
+            let body = format!(
+                "event: output\ndata: {{\"response\":\"{output}\"}}\n\n\
+                 event: error\ndata: {{\"code\":4054,\"message\":\"busy\"}}\n\n\
+                 event: done\ndata: {{}}\n\n"
+            );
+            let (tx, rx) = tokio::sync::mpsc::channel(16);
+            let (error, started, _) = stream_convert_responses_src(
+                InterruptibleLines::from_reader(std::io::Cursor::new(body)).unwrap(),
+                &tx, "resp_test", "m", None, &HashSet::new(),
+                &super::super::wb_upstream::new_read_err_slot(),
+            );
+            drop(tx);
+            assert_eq!(error.unwrap().0, 4054);
+            assert_eq!(started, sent);
+            let frames = collect_events(rx).join("\n");
+            assert_eq!(frames.is_empty(), !sent);
+            assert_eq!(frames.matches("event: response.failed").count(), sent as usize);
+            assert!(!frames.contains("response.completed") && !frames.contains("[DONE]"));
         }
     }
 

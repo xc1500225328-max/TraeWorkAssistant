@@ -69,6 +69,10 @@ pub enum TargetPool {
 }
 
 impl TargetPool {
+    pub(super) fn supports_responses(self) -> bool {
+        matches!(self, Self::Buddy | Self::BuddyAi | Self::Trae)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             TargetPool::Trae => "trae",
@@ -255,6 +259,8 @@ pub fn save_policy(data_dir: &Path, policy: &DispatchPolicy) -> Result<(), Strin
 // Copy 随 issue #186 候选链摘要取消：NoHealthy 携带 String 后不可 Copy
 #[derive(Debug, Clone, PartialEq)]
 pub enum DispatchError {
+    /// 当前模型或指定的候选链没有支持 Responses 的源。
+    UnsupportedResponses,
     /// 仅 Buddy 源模型且 wb_enabled=false（保持现有 wb_upstream_disabled 语义）
     WbDisabled,
     /// 仅 Qoder 源模型且 qoder_enabled=false（同 WbDisabled 语义镜像）
@@ -323,6 +329,18 @@ pub struct PoolCandidate {
     pub effort_hint: Option<String>,
     /// 与首选池共用调度时的后缀判定，避免把真实模型名的 -max 当作入口。
     pub max_mode_hint: bool,
+}
+
+impl Resolved {
+    pub(super) fn into_candidates(self) -> (PoolCandidate, Vec<PoolCandidate>) {
+        let first = PoolCandidate {
+            pool: self.pool,
+            model: self.model,
+            effort_hint: self.effort_hint,
+            max_mode_hint: self.max_mode_hint,
+        };
+        (first, self.fallback_chain)
+    }
 }
 
 /// 回退原因（供 warn 日志）
@@ -570,6 +588,14 @@ fn parse_chain(list: &[String]) -> Vec<ChainNode> {
 ///   strategy=priority → priority 数组即链
 /// - fallback=false（存量关闭回退）→ 仅首节点（其余节点不参与选池与移交）
 pub(crate) fn effective_chain_nodes(policy: &DispatchPolicy, canonical: &str) -> Vec<ChainNode> {
+    chain_nodes_for_request(policy, canonical, false)
+}
+
+fn chain_nodes_for_request(
+    policy: &DispatchPolicy,
+    canonical: &str,
+    responses_only: bool,
+) -> Vec<ChainNode> {
     let mut nodes: Vec<ChainNode> = if let Some(list) = policy.per_model.get(canonical) {
         parse_chain(list)
     } else if let Some(list) = &policy.nodes {
@@ -582,6 +608,10 @@ pub(crate) fn effective_chain_nodes(policy: &DispatchPolicy, canonical: &str) ->
     };
     if nodes.is_empty() {
         nodes.push(ChainNode::Auto); // 空链（含旧 smart 映射）≡ [auto]
+    }
+    // 禁用回退时也应选首个兼容节点。显式链过滤后为空时不能再补 auto。
+    if responses_only {
+        nodes.retain(|n| !matches!(n, ChainNode::Pool(p) if !p.supports_responses()));
     }
     if !policy.fallback {
         nodes.truncate(1); // 旧语义：fallback=false 仅首节点
@@ -686,6 +716,27 @@ pub fn resolve_target(
     body: &Value,
     key_id: Option<&str>,
     model_lock: bool,
+) -> Result<Resolved, DispatchError> {
+    resolve_target_inner(state, model, body, key_id, model_lock, false)
+}
+
+pub(super) fn resolve_responses_target(
+    state: &Arc<ApiSharedState>,
+    model: &str,
+    body: &Value,
+    key_id: Option<&str>,
+    model_lock: bool,
+) -> Result<Resolved, DispatchError> {
+    resolve_target_inner(state, model, body, key_id, model_lock, true)
+}
+
+fn resolve_target_inner(
+    state: &Arc<ApiSharedState>,
+    model: &str,
+    body: &Value,
+    key_id: Option<&str>,
+    model_lock: bool,
+    responses_only: bool,
 ) -> Result<Resolved, DispatchError> {
     // issue #239 模型锁：请求级逃生口——header `X-Aiwork-Model-Lock: 1`（路由层
     // 解析后传入）或 body 字段 `aiwork_model_lock: true`（本函数读端点原始请求
@@ -908,7 +959,7 @@ pub fn resolve_target(
     let trae_hit = !trae_model_disabled
         && ((buddy_hit.is_none() && qoder_hit.is_none() && codearts_hit.is_none())
             || trae_list.iter().any(|m| canonical_id(&m.id) == canonical));
-    let sources = ModelSources {
+    let mut sources = ModelSources {
         buddy: buddy_hit,
         // 审查修复：Intl 专属模型源（CN 目录未命中、Intl 目录命中）
         buddy_intl_only,
@@ -923,6 +974,21 @@ pub fn resolve_target(
         // 由 config_cache 5s TTL 保证，此处仅做源存在性与健康判定）
         custom: super::custom_models::find_enabled_all(&state.data_dir, model),
     };
+
+    if responses_only {
+        // 保留目录命中判定，避免把仅由不支持的池收录的模型误作未知模型透传 Trae。
+        if !sources.custom.is_empty() && !in_trae(&sources.trae_final.0) {
+            sources.trae = false;
+        }
+        if forced_pool.is_some_and(|p| !p.supports_responses())
+            || (!sources.trae && sources.buddy.is_none())
+        {
+            return Err(DispatchError::UnsupportedResponses);
+        }
+        sources.qoder = None;
+        sources.codearts = None;
+        sources.custom.clear();
+    }
 
     let wb_enabled = state.wb_enabled.load(std::sync::atomic::Ordering::Relaxed);
     let qoder_enabled = state
@@ -1018,7 +1084,7 @@ pub fn resolve_target(
     // - 其余：节点链展开——显式节点按链序保位；auto 原位对链上未出现的其余池
     //   按 smart 序兜底；显式空链 ≡ [auto]，缺省走存量映射。除 auto 展开外不再按
     //   POOL_FIXED_ORDER 无条件补尾（issue #239：per_model/显式链严格按链）
-    let order: Vec<TargetPool> = if let Some(p) = forced_pool {
+    let mut order: Vec<TargetPool> = if let Some(p) = forced_pool {
         vec![p]
     } else if let Some(b) = bind {
         let mut o = bind_pool_order(b);
@@ -1032,12 +1098,20 @@ pub fn resolve_target(
         expand_chain_order(
             state,
             &policy,
-            &effective_chain_nodes(&policy, &canonical),
+            &chain_nodes_for_request(&policy, &canonical, responses_only),
             &canonical,
             &catalog,
             &sources,
         )
     };
+
+    // 在粘性与健康预检前过滤，首池、粘性命中及两条回退链共用相同的能力边界。
+    if responses_only {
+        order.retain(|p| p.supports_responses());
+        if !order.iter().any(|p| sources.has_source(*p)) {
+            return Err(DispatchError::UnsupportedResponses);
+        }
+    }
 
     // 会话池粘性（§4.4 软粘，TTL 60s，内存态不落盘）：命中且池仍在当前有效链上
     // 可用 → 直接沿用。Key 绑定池优先于粘性：粘性池 ≠ 绑定池时不沿用（重新按
@@ -2018,6 +2092,64 @@ mod tests {
 
     fn policy_default() -> DispatchPolicy {
         DispatchPolicy::default()
+    }
+
+    #[test]
+    fn responses_filters_before_fallback_disabled_truncation() {
+        let mut policy = policy_default();
+        policy.fallback = false;
+        policy.nodes = Some(vec!["custom".into(), "trae".into(), "buddy".into()]);
+        assert_eq!(
+            chain_nodes_for_request(&policy, "m", true),
+            vec![ChainNode::Pool(TargetPool::Trae)],
+        );
+        assert_eq!(
+            effective_chain_nodes(&policy, "m"),
+            vec![ChainNode::Pool(TargetPool::Custom)],
+        );
+    }
+
+    #[test]
+    fn responses_filters_before_selection_and_preserves_key_preference() {
+        let mut policy = policy_default();
+        policy.nodes = Some(vec![
+            "custom".into(), "qoder".into(), "trae".into(), "codearts".into(), "buddy".into(),
+        ]);
+        let f = fixture(&["glm-5.3"], Some(&["glm-5.3"]), Some(&policy));
+        f.seed_healthy(true);
+        f.seed_healthy(false);
+        f.seed_key("wb-key", "buddy", &[]);
+        super::super::custom_models::upsert(
+            &f.dir,
+            serde_json::from_value(json!({
+                "name": "glm-5.3", "base_url": "https://custom.example.invalid", "enabled": true
+            })).unwrap(),
+        ).unwrap();
+        let body = json!({"messages":[{"role":"user","content":"hi"}]});
+        let resolve = |key| resolve_responses_target(&f.state, "glm-5.3", &body, key, false).unwrap();
+        let first = resolve(None);
+        assert_eq!(first.pool, TargetPool::Trae);
+        assert_eq!(first.fallback_chain.len(), 1);
+        assert_eq!(first.fallback_chain[0].pool, TargetPool::Buddy);
+        let bound = resolve(Some("wb-key"));
+        assert_eq!(bound.pool, TargetPool::Buddy);
+        assert_eq!(bound.fallback_chain.len(), 1);
+        assert_eq!(bound.fallback_chain[0].pool, TargetPool::Trae);
+    }
+
+    #[test]
+    fn responses_rejects_unsupported_pool_locks_and_strict_chain() {
+        let mut policy = policy_default();
+        policy.nodes = Some(vec!["qoder".into(), "custom".into(), "codearts".into()]);
+        let f = fixture(&["glm-5.3"], Some(&["glm-5.3"]), Some(&policy));
+        f.seed_healthy(true);
+        f.seed_healthy(false);
+        for model in ["glm-5.3", "qoder/glm-5.3", "codearts/glm-5.3", "custom/glm-5.3"] {
+            assert_eq!(
+                resolve_responses_target(&f.state, model, &json!({}), None, false).unwrap_err(),
+                DispatchError::UnsupportedResponses,
+            );
+        }
     }
 
     // ---------- issue #90 修复③a：池前缀模型 id ----------

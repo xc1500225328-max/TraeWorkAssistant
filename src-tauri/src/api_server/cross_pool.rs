@@ -1,6 +1,6 @@
 //! F-81：流式执行期跨池移交。仅池内轮换耗尽且未发业务帧时进入。
 //! 候选链由调度一次生成，每次只传剩余后缀。guard 随流移交，下一池取号时
-//! 重绑账号，链耗尽时 Drop 释放。Responses 专属 WB，Custom 组内自冗余。
+//! 重绑账号，链耗尽时 Drop 释放。Responses 支持 Buddy 两档与 Trae，Custom 组内自冗余。
 
 use super::dispatch::{PoolCandidate, TargetPool};
 use super::routes::Protocol;
@@ -73,10 +73,9 @@ fn next_candidate(
     proto: Protocol,
 ) -> Option<(&PoolCandidate, &[PoolCandidate])> {
     next.iter().enumerate().find_map(|(i, cand)| {
-        let supported = match cand.pool {
-            TargetPool::Buddy | TargetPool::BuddyAi => true,
-            TargetPool::Trae | TargetPool::Qoder | TargetPool::CodeArts => proto != Protocol::Responses,
-            TargetPool::Custom => false,
+        let supported = match proto {
+            Protocol::Responses => cand.pool.supports_responses(),
+            _ => cand.pool != TargetPool::Custom,
         };
         supported.then(|| (cand, &next[i + 1..]))
     })
@@ -143,14 +142,26 @@ mod tests {
     }
 
     #[test]
-    fn responses_skips_trae_and_continues_to_wb() {
+    fn responses_hands_off_from_trae_to_both_buddy_pools() {
         use TargetPool::*;
         let chain = [Trae, Custom, Qoder, CodeArts, BuddyAi, Buddy].map(candidate);
         let (target, rest) = next_candidate(&chain, Protocol::Responses).unwrap();
+        assert_eq!(target.pool, Trae);
+        let (target, rest) = next_candidate(rest, Protocol::Responses).unwrap();
         assert_eq!(target.pool, BuddyAi);
-        assert_eq!(rest.len(), 1);
-        assert_eq!(rest[0].pool, Buddy);
-        assert!(next_candidate(&chain[..4], Protocol::Responses).is_none());
+        let (target, rest) = next_candidate(rest, Protocol::Responses).unwrap();
+        assert_eq!(target.pool, Buddy);
+        assert!(rest.is_empty());
+    }
+
+    #[test]
+    fn responses_hands_off_to_trae_skipping_unsupported_pools() {
+        use TargetPool::*;
+        let chain = [Custom, Qoder, CodeArts, Trae].map(candidate);
+        assert!(next_candidate(&chain[..3], Protocol::Responses).is_none());
+        let (target, rest) = next_candidate(&chain, Protocol::Responses).unwrap();
+        assert_eq!(target.pool, Trae);
+        assert!(rest.is_empty());
     }
 
     #[test]
