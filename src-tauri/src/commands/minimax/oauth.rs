@@ -218,10 +218,22 @@ fn exchange(st: &AppState, p: &mut Pending) -> MiniMaxOAuthPollResult {
                 return result("pending", "等待浏览器授权", p.interval);
             }
             match mm::import_account(st, &p.region, &body, "", None) {
-                Ok(account) => MiniMaxOAuthPollResult {
-                    account: Some(account),
-                    ..result("done", "登录成功", p.interval)
-                },
+                Ok(account) => {
+                    // OAuth 登录后尽力立即查一次积分余额（失败不阻断登录）
+                    let snap = mm::credits(st, &account);
+                    let final_account = if snap.error.is_none() {
+                        mm::accounts(st)
+                            .ok()
+                            .and_then(|rows| rows.into_iter().find(|a| a.id == account.id))
+                            .unwrap_or(account)
+                    } else {
+                        account
+                    };
+                    MiniMaxOAuthPollResult {
+                        account: Some(final_account),
+                        ..result("done", "登录成功", p.interval)
+                    }
+                }
                 Err(e) => result("error", &e, p.interval),
             }
         }

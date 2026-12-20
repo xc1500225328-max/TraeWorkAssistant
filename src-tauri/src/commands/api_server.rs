@@ -3580,9 +3580,9 @@ pub fn api_unified_models(
                     s.codearts_enabled.load(std::sync::atomic::Ordering::Relaxed),
                     s.codearts_pool.has_selectable(),
                     s.minimax_enabled.load(std::sync::atomic::Ordering::Relaxed),
-                    s.minimax_pool.has_selectable(),
+                    s.minimax_pool.has_selectable_in(None, true),
                     s.raccoon_enabled.load(std::sync::atomic::Ordering::Relaxed),
-                    s.raccoon_pool.has_selectable(),
+                    s.raccoon_pool.has_selectable_in(None, true),
                 )
             }
             None => {

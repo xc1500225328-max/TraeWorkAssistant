@@ -889,11 +889,17 @@ pub(super) fn run_minimax_stream(
             );
             return;
         }
-        let Some(picked) = state.minimax_pool.pick_excluding_constrained(
-            &tried,
-            allowed.as_ref(),
-            dedicated.as_deref(),
-        ) else {
+        let skip_credit = minimax_common::is_free_model(&upstream_model);
+        let Some(picked) = state
+            .minimax_pool
+            .pick_excluding_constrained_ev(
+                &tried,
+                allowed.as_ref(),
+                dedicated.as_deref(),
+                skip_credit,
+            )
+            .map(|(p, _)| p)
+        else {
             state.logger.log_request(
                 "minimax",
                 "POST",
@@ -1121,12 +1127,19 @@ pub async fn minimax_aggregate_chat(
         let mut last_err = String::from("MiniMax 池无可用账号");
         let mut last_status: u16 = 503;
 
+        let skip_credit = minimax_common::is_free_model(&upstream_model);
+
         loop {
-            let Some(picked) = state.minimax_pool.pick_excluding_constrained(
-                &tried,
-                allowed.as_ref(),
-                dedicated.as_deref(),
-            ) else {
+            let Some(picked) = state
+                .minimax_pool
+                .pick_excluding_constrained_ev(
+                    &tried,
+                    allowed.as_ref(),
+                    dedicated.as_deref(),
+                    skip_credit,
+                )
+                .map(|(p, _)| p)
+            else {
                 let dur = start_ts.elapsed().as_millis() as u64;
                 state.record_usage_bucket(
                     UsageBucket::MiniMax,

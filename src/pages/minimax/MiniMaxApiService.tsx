@@ -35,11 +35,10 @@ function fmtTokens(n: number | null): string {
   return String(n);
 }
 
-// 与 PoolHealthBadges 的就绪条件一致，在途请求不计为异常。
+// 与 PoolHealthBadges（allowZeroCredits）就绪条件一致：MiniMax 0 积分免费号可调度 M3 / M3.1-Flash，不计为异常。
 function isHealthy(p: PoolStatus) {
   const expiry = p.credits_expire_at;
   return !p.cooling && !p.disabled && !p.hard_credit &&
-    (p.credits == null || p.credits > 0) &&
     (expiry == null || expiry <= 0 || expiry >= Math.floor(Date.now() / 1000));
 }
 
@@ -401,7 +400,7 @@ export default function MiniMaxApiService() {
         <StatCard label="健康账号 / 入池总数" value={`${healthy ?? '—'} / ${total ?? '—'}`}
           tone="green" hint={pool ? '含正在处理请求的健康账号' : '暂无实时池状态'} />
         <StatCard label="冷却或异常" value={abnormal ?? '—'} tone={abnormal ? 'amber' : 'slate'}
-          hint="池内冷却、禁用或积分异常" />
+          hint="池内冷却、禁用或硬耗尽（0 积分号免费模型仍就绪）" />
         <StatCard label="今日活跃账号" value={usage ? active : '—'} tone="blue"
           hint={usage ? `今日请求 ${(today?.total_requests ?? 0).toLocaleString()} 次` : '暂无用量数据'} />
       </div>
@@ -456,7 +455,7 @@ export default function MiniMaxApiService() {
                           {a.enabled && !status && (
                             <Badge>{running ? '暂无运行状态' : '已选入池'}</Badge>
                           )}
-                          <PoolHealthBadges s={status} running={running} />
+                          <PoolHealthBadges s={status} running={running} allowZeroCredits />
                         </div>
                       </div>
                     </label>

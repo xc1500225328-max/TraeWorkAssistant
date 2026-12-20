@@ -1411,6 +1411,19 @@ pub(crate) fn parse_catalog(body: &Value) -> Result<Vec<RaccoonModelInfo>, Strin
     Ok(out)
 }
 
+/// 判定小浣熊模型是否为 0× 免费模型（如 `sn-sensenova-6-9-flash`），
+/// 免费模型取号时豁免零积分与保留积分过滤。
+pub fn is_free_model(data_dir: &Path, model: &str) -> bool {
+    let trimmed = model.trim();
+    let stripped = trimmed
+        .strip_prefix("raccoon/")
+        .or_else(|| trimmed.strip_prefix("Raccoon/"))
+        .unwrap_or(trimmed);
+    resolve_model(data_dir, stripped)
+        .and_then(|m| m.multiplier)
+        .is_some_and(|mul| mul <= 0.0)
+}
+
 /// 使用任一启用账号同步小浣熊最新模型目录并落库。
 pub fn sync_models(state: &AppState) -> Result<Vec<RaccoonModelInfo>, String> {
     let rows = accounts(state)?;

@@ -35,11 +35,14 @@ export function PoolHealthBadges({
   s,
   running,
   tokenInvalid = false,
+  allowZeroCredits = false,
 }: {
   s?: PoolStatus;
   running: boolean;
   /** 凭证已失效（RefreshTokenBadge 已示，避免「已禁用」徽标重复） */
   tokenInvalid?: boolean;
+  /** 池内存在 0 积分免费可用模型（如 MiniMax-M3 / M3.1-Flash）：零积分账号仍视为就绪，仅标提示徽标 */
+  allowZeroCredits?: boolean;
 }) {
   if (!s) return null;
   const nowSec = Math.floor(Date.now() / 1000);
@@ -47,7 +50,11 @@ export function PoolHealthBadges({
   const creditsExpired =
     s.credits_expire_at != null && s.credits_expire_at > 0 && s.credits_expire_at < nowSec;
   const selectable =
-    !s.disabled && !s.cooling && !s.hard_credit && !creditsExhausted && !creditsExpired;
+    !s.disabled &&
+    !s.cooling &&
+    !s.hard_credit &&
+    (allowZeroCredits || !creditsExhausted) &&
+    !creditsExpired;
   return (
     <>
       {s.disabled && !tokenInvalid && <Badge tone="red">已禁用</Badge>}
@@ -55,7 +62,12 @@ export function PoolHealthBadges({
       {s.cooling && (
         <Badge tone="amber">冷却中·{cooldownReasonLabel(s.cooldown_reason)}</Badge>
       )}
-      {creditsExhausted && <Badge tone="amber">零积分</Badge>}
+      {creditsExhausted &&
+        (allowZeroCredits ? (
+          <Badge tone="blue">0 积分·免费模型可用</Badge>
+        ) : (
+          <Badge tone="amber">零积分</Badge>
+        ))}
       {creditsExpired && <Badge tone="amber">积分已过期</Badge>}
       {running &&
         selectable &&

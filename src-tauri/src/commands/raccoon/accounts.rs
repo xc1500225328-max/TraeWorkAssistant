@@ -23,7 +23,20 @@ pub async fn raccoon_account_import(
     note: Option<String>,
 ) -> Result<RaccoonAccountView, String> {
     let st = state.inner().clone();
-    let res = super::blocking(move || rc::import_account(&st, &raw, name, note)).await?;
+    let res = super::blocking(move || {
+        let imported = rc::import_account(&st, &raw, name, note)?;
+        // 导入成功后尽力立即拉取一次积分余额（失败不阻断导入），避免界面先显示「—」
+        let snap = rc::fetch_credits(&st, &imported);
+        if snap.error.is_none() {
+            if let Ok(rows) = rc::accounts(&st) {
+                if let Some(fresh) = rows.into_iter().find(|a| a.id == imported.id) {
+                    return Ok(fresh);
+                }
+            }
+        }
+        Ok(imported)
+    })
+    .await?;
     sync_raccoon_pool_if_running(&state, &runtime);
     Ok(res)
 }

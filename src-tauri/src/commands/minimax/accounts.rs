@@ -29,7 +29,17 @@ pub async fn minimax_account_add_manual(
     let st = state.inner().clone();
     let res = super::blocking(move || {
         let body = json!({"access_token":access_token, "refresh_token":refresh_token});
-        mm::import_account(&st, zone, &body, &name, note)
+        let imported = mm::import_account(&st, zone, &body, &name, note)?;
+        // 添加成功后尽力立即查一次积分余额（失败不阻断导入）
+        let snap = mm::credits(&st, &imported);
+        if snap.error.is_none() {
+            if let Ok(rows) = mm::accounts(&st) {
+                if let Some(fresh) = rows.into_iter().find(|a| a.id == imported.id) {
+                    return Ok(fresh);
+                }
+            }
+        }
+        Ok(imported)
     })
     .await?;
     sync_minimax_pool_if_running(&state, &runtime);

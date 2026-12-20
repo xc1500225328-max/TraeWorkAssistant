@@ -660,7 +660,23 @@ fn ledger(body: &Value) -> Option<MiniMaxCreditSnapshot> {
 fn membership(body: &Value) -> Option<MiniMaxCreditSnapshot> {
     let data = body.get("data").unwrap_or(body);
     let summary = &data["op_credit_summary"];
-    let remaining = number(&summary["total_remaining_amount"])?.max(0.0);
+    let op_remaining = number(&summary["total_remaining_amount"]).map(|n| n.max(0.0));
+    let legacy_remaining = [
+        "total_remains_credit",
+        "opcredit_balance",
+        "daily_login_gift_credit_remaining",
+    ]
+    .iter()
+    .filter_map(|k| number(&data[*k]))
+    .map(|n| n.max(0.0))
+    .reduce(f64::max);
+
+    let remaining = match (op_remaining, legacy_remaining) {
+        (Some(op), Some(leg)) if op <= 0.0 && leg > 0.0 => leg,
+        (Some(op), _) => op,
+        (None, Some(leg)) => leg,
+        (None, None) => return None,
+    };
     let mut snap = MiniMaxCreditSnapshot {
         remaining,
         total: remaining,
@@ -703,12 +719,43 @@ fn fetch_balance(
                 .call(),
         )
     });
-    if let Some(snap) = result.as_ref().ok().and_then(ledger) {
-        return Ok(snap);
+    let ledger_snap = result.as_ref().ok().and_then(ledger);
+    if let Some(ref snap) = ledger_snap {
+        if snap.remaining > 0.0 || !snap.packages.is_empty() {
+            return Ok(MiniMaxCreditSnapshot {
+                id: snap.id.clone(),
+                name: snap.name.clone(),
+                region: snap.region.clone(),
+                remaining: snap.remaining,
+                total: snap.total,
+                source: snap.source.clone(),
+                cycle_end: snap.cycle_end,
+                packages: snap
+                    .packages
+                    .iter()
+                    .map(|p| MiniMaxCreditPackage {
+                        name: p.name.clone(),
+                        total: p.total,
+                        used: p.used,
+                        end: p.end,
+                    })
+                    .collect(),
+                error: snap.error.clone(),
+                updated_at: snap.updated_at,
+            });
+        }
     }
-    let body =
-        client.call(|a, token| signed(&a.region, token, &a.account_id, Endpoint::Membership))?;
-    membership(&body).ok_or_else(|| "MiniMax 账本与会员信息均未返回可用积分".into())
+    match client.call(|a, token| signed(&a.region, token, &a.account_id, Endpoint::Membership)) {
+        Ok(body) => {
+            if let Some(mem) = membership(&body) {
+                if mem.remaining > 0.0 || ledger_snap.is_none() {
+                    return Ok(mem);
+                }
+            }
+            ledger_snap.ok_or_else(|| "MiniMax 账本与会员信息均未返回可用积分".into())
+        }
+        Err(e) => ledger_snap.ok_or(e),
+    }
 }
 
 pub fn credits(state: &AppState, row: &MiniMaxAccountView) -> MiniMaxCreditSnapshot {
@@ -1046,6 +1093,18 @@ pub fn resolve_model(data_dir: &Path, model: &str) -> Option<MiniMaxModelInfo> {
         })
 }
 
+/// MiniMax 免费可用模型判定：0 积分免费账号对 `MiniMax-M3`、`MiniMax-M3.1-Flash`
+/// 同样为 `available`，调度时可豁免零积分与保留积分过滤（付费模型如 `MiniMax-M4` 不豁免）。
+pub fn is_free_model(model: &str) -> bool {
+    let trimmed = model.trim();
+    let stripped = trimmed
+        .strip_prefix("minimax/")
+        .or_else(|| trimmed.strip_prefix("MiniMax/"))
+        .unwrap_or(trimmed);
+    let norm = stripped.to_ascii_lowercase().replace('_', "-");
+    matches!(norm.as_str(), "minimax-m3" | "minimax-m3.1-flash")
+}
+
 /// 网关请求期从 Vault 解析出的 MiniMax 凭证快照（零落盘、不入日志）。
 #[derive(Clone)]
 pub struct MiniMaxCreds {
@@ -1235,6 +1294,16 @@ mod tests {
         .unwrap();
         assert_eq!(fallback.remaining, 16.25);
         assert_eq!(fallback.source, "membership");
+
+        let legacy = membership(&json!({
+            "op_credit_summary": null,
+            "total_remains_credit": 400
+        }))
+        .unwrap();
+        assert_eq!(legacy.remaining, 400.0);
+        assert!(is_free_model("MiniMax-M3"));
+        assert!(is_free_model("minimax/minimax-m3.1-flash"));
+        assert!(!is_free_model("MiniMax-M4"));
     }
 
     #[test]

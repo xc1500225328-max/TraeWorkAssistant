@@ -1686,13 +1686,37 @@ fn pool_health(
             Ok(())
         }
         TargetPool::MiniMax => {
-            if !state.minimax_pool.has_selectable_in(allowed, true) {
+            let mm_free = sources
+                .minimax
+                .as_deref()
+                .map(crate::tasks::minimax_common::is_free_model)
+                .unwrap_or(false);
+            if !state.minimax_pool.has_selectable_in(allowed, mm_free) {
+                let (soft_cooling, _) = state.minimax_pool.soft_cooldown_stats();
+                if soft_cooling > 0 {
+                    return Err(FallbackReason::PoolCooling);
+                }
+                if !mm_free && state.minimax_pool.credit_blocked_stats_in(allowed) > 0 {
+                    return Err(FallbackReason::CreditReserve);
+                }
                 return Err(FallbackReason::NoHealthyAccount);
             }
             Ok(())
         }
         TargetPool::Raccoon => {
-            if !state.raccoon_pool.has_selectable_in(allowed, true) {
+            let rc_free = sources
+                .raccoon
+                .as_deref()
+                .map(|m| crate::tasks::raccoon_common::is_free_model(&state.data_dir, m))
+                .unwrap_or(false);
+            if !state.raccoon_pool.has_selectable_in(allowed, rc_free) {
+                let (soft_cooling, _) = state.raccoon_pool.soft_cooldown_stats();
+                if soft_cooling > 0 {
+                    return Err(FallbackReason::PoolCooling);
+                }
+                if !rc_free && state.raccoon_pool.credit_blocked_stats_in(allowed) > 0 {
+                    return Err(FallbackReason::CreditReserve);
+                }
                 return Err(FallbackReason::NoHealthyAccount);
             }
             Ok(())
@@ -4551,6 +4575,83 @@ mod tests {
         let res = f.resolve("sensechat-pro").expect("开启后应路由到小浣熊池");
         assert_eq!(res.pool, TargetPool::Raccoon);
         assert_eq!(res.model, "SenseChat-Pro");
+    }
+
+    #[test]
+    fn t51_minimax_and_raccoon_free_models_bypass_zero_credits() {
+        let f = fixture(&[], None, None);
+        f.state
+            .minimax_enabled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        f.state
+            .minimax_pool
+            .sync_from_minimax(&[crate::tasks::minimax_common::MiniMaxAccountView {
+                id: "mm-zero".into(),
+                name: "mm-free".into(),
+                region: "cn".into(),
+                credits_remaining: Some(0.0),
+                enabled: true,
+                ..Default::default()
+            }]);
+        let m3 = f.resolve("minimax/MiniMax-M3").expect("0 积分免费号应可路由 MiniMax-M3");
+        assert_eq!(m3.pool, TargetPool::MiniMax);
+        let flash = f
+            .resolve("minimax/MiniMax-M3.1-Flash")
+            .expect("0 积分免费号应可路由 MiniMax-M3.1-Flash");
+        assert_eq!(flash.pool, TargetPool::MiniMax);
+        let m4_err = f.resolve("minimax/MiniMax-M4").unwrap_err();
+        assert!(
+            matches!(m4_err, DispatchError::NoHealthy(TargetPool::MiniMax, _)),
+            "0 积分账号请求付费 MiniMax-M4 应被积分过滤拦下，实际：{m4_err:?}"
+        );
+
+        crate::store::db(&f.dir)
+            .kv_set(
+                "raccoon_models",
+                &vec![
+                    crate::tasks::raccoon_common::RaccoonModelInfo {
+                        id: "sn-free".into(),
+                        name: "SN Free".into(),
+                        category: "默认".into(),
+                        multiplier: Some(0.0),
+                        max_input_tokens: Some(128000),
+                        supports_images: Some(false),
+                        supports_tool_call: Some(true),
+                    },
+                    crate::tasks::raccoon_common::RaccoonModelInfo {
+                        id: "sn-paid".into(),
+                        name: "SN Paid".into(),
+                        category: "默认".into(),
+                        multiplier: Some(1.0),
+                        max_input_tokens: Some(128000),
+                        supports_images: Some(false),
+                        supports_tool_call: Some(true),
+                    },
+                ],
+            )
+            .unwrap();
+        f.state
+            .raccoon_enabled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        f.state
+            .raccoon_pool
+            .sync_from_raccoon(&[crate::tasks::raccoon_common::RaccoonAccountView {
+                id: "rc-zero".into(),
+                name: "rc-free".into(),
+                uid: "u0".into(),
+                device_id: crate::tasks::raccoon_common::derive_device_id("u0"),
+                credits_remaining: Some(0.0),
+                enabled: true,
+                needs_relogin: false,
+                ..Default::default()
+            }]);
+        let rc_free = f.resolve("raccoon/sn-free").expect("0× 小浣熊模型应豁免 0 积分");
+        assert_eq!(rc_free.pool, TargetPool::Raccoon);
+        let rc_paid = f.resolve("raccoon/sn-paid").unwrap_err();
+        assert!(
+            matches!(rc_paid, DispatchError::NoHealthy(TargetPool::Raccoon, _)),
+            "0 积分账号请求付费小浣熊模型应被积分过滤拦下，实际：{rc_paid:?}"
+        );
     }
 
     /// 仅 Qoder 源模型（MiniMax-M3.1-Flash 为 Qoder 目录独有；Sonus 已按产品决策

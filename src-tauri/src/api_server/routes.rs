@@ -928,9 +928,9 @@ pub async fn healthz(State(state): State<Arc<ApiSharedState>>) -> Response {
     let codearts_enabled = state.codearts_enabled.load(std::sync::atomic::Ordering::Relaxed);
     let codearts_ok = codearts_enabled && state.codearts_pool.has_selectable();
     let minimax_enabled = state.minimax_enabled.load(std::sync::atomic::Ordering::Relaxed);
-    let minimax_ok = minimax_enabled && state.minimax_pool.has_selectable();
+    let minimax_ok = minimax_enabled && state.minimax_pool.has_selectable_in(None, true);
     let raccoon_enabled = state.raccoon_enabled.load(std::sync::atomic::Ordering::Relaxed);
-    let raccoon_ok = raccoon_enabled && state.raccoon_pool.has_selectable();
+    let raccoon_ok = raccoon_enabled && state.raccoon_pool.has_selectable_in(None, true);
     if solo_ok || wb_ok || qoder_ok || buddy_ai_ok || codearts_ok || minimax_ok || raccoon_ok {
         (
             StatusCode::OK,
@@ -1132,9 +1132,9 @@ pub async fn models(State(state): State<Arc<ApiSharedState>>) -> impl IntoRespon
     let codearts_enabled = state.codearts_enabled.load(std::sync::atomic::Ordering::Relaxed);
     let codearts_ok = state.codearts_pool.has_selectable();
     let minimax_enabled = state.minimax_enabled.load(std::sync::atomic::Ordering::Relaxed);
-    let minimax_ok = state.minimax_pool.has_selectable();
+    let minimax_ok = state.minimax_pool.has_selectable_in(None, true);
     let raccoon_enabled = state.raccoon_enabled.load(std::sync::atomic::Ordering::Relaxed);
-    let raccoon_ok = state.raccoon_pool.has_selectable();
+    let raccoon_ok = state.raccoon_pool.has_selectable_in(None, true);
     // buddy-ai 源旗标（阶段 2 审查修复）：Intl 静态目录入统一目录（Intl 专属 id
     // 可被发现/加入白名单），徽章 = 开关 && 池健康
     let buddy_ai_enabled = state
